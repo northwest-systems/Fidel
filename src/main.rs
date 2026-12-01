@@ -4,8 +4,8 @@ mod review;
 mod snapshot;
 
 use model::{
-    generate_work_id, read_json_file, work_dir, write_json_file, CliError, ExpectedFile,
-    ReviewFile, SnapshotRecord, SpecDocument, WorkRecord,
+    generate_work_id, read_json_file, work_file, write_json_file, CliError, ExpectedFile,
+    ReviewFile, SpecDocument, WorkBundle, WorkRecord,
 };
 use report::{render_json, render_markdown};
 use review::evaluate_review;
@@ -94,7 +94,7 @@ fn cmd_begin(args: &[String]) -> Result<ExitCode, CliError> {
     let (baseline, target_artifacts) = capture_baseline(&workdir, &artifact_paths)?;
 
     let work_id = generate_work_id(instruction.as_bytes())?;
-    let dir = work_dir(&work_id)?;
+    let bundle_path = work_file(&work_id)?;
 
     let record = WorkRecord {
         work_id: work_id.clone(),
@@ -108,8 +108,14 @@ fn cmd_begin(args: &[String]) -> Result<ExitCode, CliError> {
         target_artifacts,
     };
 
-    let work_json_path = dir.join("work.json");
-    write_json_file(&work_json_path, &record)?;
+    let bundle = WorkBundle {
+        work: record,
+        snapshot: None,
+        review: None,
+        report: None,
+        report_markdown: None,
+    };
+    write_json_file(&bundle_path, &bundle)?;
 
     println!("{work_id}");
     Ok(ExitCode::SUCCESS)
@@ -136,22 +142,21 @@ fn cmd_collect(args: &[String]) -> Result<ExitCode, CliError> {
     }
 
     let work_id = work_id.ok_or_else(|| CliError("Missing required --work <WORK_ID>".into()))?;
-    let dir = work_dir(&work_id)?;
-    let work: WorkRecord = read_json_file(&dir.join("work.json"))?;
+    let bundle_path = work_file(&work_id)?;
+    let mut bundle: WorkBundle = read_json_file(&bundle_path)?;
 
-    let snapshot = collect_snapshot(&work, &artifact_paths, false)?;
-    let snapshot_path = dir.join("snapshot.json");
-    write_json_file(&snapshot_path, &snapshot)?;
-
+    let snapshot = collect_snapshot(&bundle.work, &artifact_paths, false)?;
     let output = serde_json::json!({
         "work_id": snapshot.work_id,
         "snapshot": snapshot.snapshot_hash,
-        "work_file": normalize_path_str(&dir.join("work.json")),
-        "snapshot_file": normalize_path_str(&snapshot_path),
+        "work_file": normalize_path_str(&bundle_path),
         "diffs": snapshot.diffs.len(),
         "artifacts": snapshot.artifacts.len(),
         "unverified": snapshot.unverified.len()
     });
+    bundle.snapshot = Some(snapshot);
+    write_json_file(&bundle_path, &bundle)?;
+
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(ExitCode::SUCCESS)
 }
@@ -188,23 +193,28 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, CliError> {
     let review_file =
         review_path.ok_or_else(|| CliError("Missing required --review <FILE>".into()))?;
 
-    let dir = work_dir(&work_id)?;
-    let work: WorkRecord = read_json_file(&dir.join("work.json"))?;
-    let saved_snapshot: SnapshotRecord = read_json_file(&dir.join("snapshot.json"))?;
+    let bundle_path = work_file(&work_id)?;
+    let mut bundle: WorkBundle = read_json_file(&bundle_path)?;
+    let saved_snapshot = bundle.snapshot.clone().ok_or_else(|| {
+        CliError(format!(
+            "Snapshot not found in '{}'. Run `fidel collect --work {work_id}` first.",
+            bundle_path.display()
+        ))
+    })?;
     let review: ReviewFile = read_json_file(&PathBuf::from(&review_file))?;
 
-    let live_snapshot = collect_live_snapshot(&work, &saved_snapshot)?;
+    let live_snapshot = collect_live_snapshot(&bundle.work, &saved_snapshot)?;
 
-    let (report_data, passed) = evaluate_review(&work, &saved_snapshot, &live_snapshot, &review);
+    let (report_data, passed) =
+        evaluate_review(&bundle.work, &saved_snapshot, &live_snapshot, &review);
     let report_md = render_markdown(&report_data);
     let report_json = render_json(&report_data)?;
 
-    // Persist review.json, report.md, report.json inside OS local data dir (outside target repo)
-    write_json_file(&dir.join("review.json"), &review)?;
-    fs::write(dir.join("report.md"), &report_md)
-        .map_err(|e| CliError(format!("Failed to write report.md: {e}")))?;
-    fs::write(dir.join("report.json"), &report_json)
-        .map_err(|e| CliError(format!("Failed to write report.json: {e}")))?;
+    // Persist review and report into the single local data file (outside target repo)
+    bundle.review = Some(review);
+    bundle.report = Some(report_data);
+    bundle.report_markdown = Some(report_md.clone());
+    write_json_file(&bundle_path, &bundle)?;
 
     if format == "json" {
         print!("{report_json}");

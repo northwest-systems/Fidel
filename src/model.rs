@@ -270,6 +270,19 @@ pub struct ReportData {
     pub summary: ReportSummary,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkBundle {
+    pub work: WorkRecord,
+    #[serde(default)]
+    pub snapshot: Option<SnapshotRecord>,
+    #[serde(default)]
+    pub review: Option<ReviewFile>,
+    #[serde(default)]
+    pub report: Option<ReportData>,
+    #[serde(default)]
+    pub report_markdown: Option<String>,
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -358,9 +371,9 @@ pub fn validate_work_id(work_id: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-pub fn work_dir(work_id: &str) -> Result<PathBuf, CliError> {
+pub fn work_file(work_id: &str) -> Result<PathBuf, CliError> {
     validate_work_id(work_id)?;
-    Ok(data_root_dir()?.join(work_id))
+    Ok(data_root_dir()?.join(format!("{work_id}.json")))
 }
 
 pub fn generate_work_id(seed: &[u8]) -> Result<String, CliError> {
@@ -377,7 +390,7 @@ pub fn generate_work_id(seed: &[u8]) -> Result<String, CliError> {
         material.extend_from_slice(seed);
         let hash = sha256_hex(&material);
         let candidate = format!("work-{}-{}", now.as_secs(), &hash[..8]);
-        if !root.join(&candidate).exists() {
+        if !root.join(format!("{candidate}.json")).exists() {
             return Ok(candidate);
         }
     }

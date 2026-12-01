@@ -37,7 +37,7 @@ pub fn evaluate_review(
             findings.push(ReportFinding {
                 issue: "ImplementerおよびReviewerのセッション識別情報が欠落しています".to_string(),
                 basis: "独立セッションによる検証が必須".to_string(),
-                target: "work.json / review.json".to_string(),
+                target: "work / review".to_string(),
                 action: "Implementerと独立したReviewerの異なるセッション識別子を記録して再検証する"
                     .to_string(),
             });
@@ -48,7 +48,7 @@ pub fn evaluate_review(
             findings.push(ReportFinding {
                 issue: "Implementerのセッション識別情報が欠落しています".to_string(),
                 basis: "独立セッションの比較にImplementerのセッション識別情報が必要".to_string(),
-                target: "work.json (implementer_session)".to_string(),
+                target: "work.implementer_session".to_string(),
                 action: "fidel begin時に--sessionでImplementerセッション識別子を指定する"
                     .to_string(),
             });
@@ -59,7 +59,7 @@ pub fn evaluate_review(
             findings.push(ReportFinding {
                 issue: "Reviewerのセッション識別情報が欠落しています".to_string(),
                 basis: "独立したReviewerの検証結果が必須".to_string(),
-                target: "review.json (reviewer_session)".to_string(),
+                target: "review.reviewer_session".to_string(),
                 action: "独立したReviewerセッションで検証を実施しreviewer_sessionを記録する"
                     .to_string(),
             });
@@ -71,7 +71,7 @@ pub fn evaluate_review(
                 findings.push(ReportFinding {
                     issue: format!("ImplementerとReviewerのセッション識別子が同一です ({imp})"),
                     basis: "同一セッションでの自己レビューは禁止".to_string(),
-                    target: "work.json / review.json".to_string(),
+                    target: "work / review".to_string(),
                     action: "Implementerとは別の独立したReviewerセッションで再検証する".to_string(),
                 });
             }
@@ -89,8 +89,8 @@ pub fn evaluate_review(
                 "expected={}, review={}",
                 saved_snapshot.snapshot_hash, review.snapshot
             ),
-            target: "review.json (snapshot)".to_string(),
-            action: "最新のsnapshot.jsonを対象に独立レビューを再実施する".to_string(),
+            target: "review.snapshot".to_string(),
+            action: "最新のsnapshotを対象に独立レビューを再実施する".to_string(),
         });
     }
 
@@ -153,9 +153,9 @@ pub fn evaluate_review(
             passed = false;
             findings.push(ReportFinding {
                 issue: format!("不正なExpected参照IDが含まれています: {}", re.id),
-                basis: "work.jsonに存在しないExpected IDは参照できない".to_string(),
-                target: format!("review.json (expected: {})", re.id),
-                action: "work.jsonの想定実装項目IDと一致させる".to_string(),
+                basis: "保存済みworkに存在しないExpected IDは参照できない".to_string(),
+                target: format!("review.expected ({})", re.id),
+                action: "保存済みworkの想定実装項目IDと一致させる".to_string(),
             });
             continue;
         }
@@ -284,9 +284,9 @@ pub fn evaluate_review(
                         "Actual '{}' が存在しない差分ID '{}' を参照しています",
                         ra.id, did
                     ),
-                    basis: "snapshot.jsonに存在しない差分IDは参照できない".to_string(),
-                    target: format!("review.json (actual: {})", ra.id),
-                    action: "snapshot.jsonの有効な差分IDへ修正する".to_string(),
+                    basis: "保存済みsnapshotに存在しない差分IDは参照できない".to_string(),
+                    target: format!("review.actual ({})", ra.id),
+                    action: "保存済みsnapshotの有効な差分IDへ修正する".to_string(),
                 });
             } else {
                 covered_diffs.insert(did.as_str());
@@ -301,9 +301,9 @@ pub fn evaluate_review(
                         "Actual '{}' が存在しないExpected ID '{}' を参照しています",
                         ra.id, eid
                     ),
-                    basis: "work.jsonに存在しないExpected IDは参照できない".to_string(),
-                    target: format!("review.json (actual: {})", ra.id),
-                    action: "work.jsonの有効なExpected IDへ修正する".to_string(),
+                    basis: "保存済みworkに存在しないExpected IDは参照できない".to_string(),
+                    target: format!("review.actual ({})", ra.id),
+                    action: "保存済みworkの有効なExpected IDへ修正する".to_string(),
                 });
             }
         }

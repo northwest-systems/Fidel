@@ -67,19 +67,22 @@ impl TestEnv {
         cmd.output().expect("failed to execute fidel binary")
     }
 
-    fn work_dir(&self, work_id: &str) -> PathBuf {
+    fn fidel_data_dir(&self) -> PathBuf {
         #[cfg(target_os = "macos")]
         {
             self.data_home
                 .join("Library")
                 .join("Application Support")
                 .join("fidel")
-                .join(work_id)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.data_home.join("fidel").join(work_id)
+            self.data_home.join("fidel")
         }
+    }
+
+    fn work_file(&self, work_id: &str) -> PathBuf {
+        self.fidel_data_dir().join(format!("{work_id}.json"))
     }
 
     fn begin_default(&self, instruction: &str, expected: Value, session: Option<&str>) -> String {
@@ -127,9 +130,10 @@ impl TestEnv {
             "fidel collect failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let snapshot_path = self.work_dir(work_id).join("snapshot.json");
-        let raw = fs::read_to_string(snapshot_path).unwrap();
-        serde_json::from_str(&raw).unwrap()
+        let bundle_path = self.work_file(work_id);
+        let raw = fs::read_to_string(bundle_path).unwrap();
+        let bundle: Value = serde_json::from_str(&raw).unwrap();
+        bundle["snapshot"].clone()
     }
 
     fn check_with_review(&self, work_id: &str, review: Value) -> Output {
@@ -187,12 +191,13 @@ fn test_expected_items_fixed_before_work() {
     let expected = default_expected();
     let work_id = env.begin_default("app.txtを更新せよ", expected, Some("session-a"));
 
-    // Mutate the original input expected.json after begin; saved work.json must remain fixed.
+    // Mutate the original input expected.json after begin; saved work must remain fixed.
     let exp_input = env.inputs.join("expected.json");
     fs::write(&exp_input, r#"{"items":[]}"#).unwrap();
 
-    let work_raw = fs::read_to_string(env.work_dir(&work_id).join("work.json")).unwrap();
-    let work_json: Value = serde_json::from_str(&work_raw).unwrap();
+    let bundle_raw = fs::read_to_string(env.work_file(&work_id)).unwrap();
+    let bundle_json: Value = serde_json::from_str(&bundle_raw).unwrap();
+    let work_json = &bundle_json["work"];
     assert_eq!(work_json["expected"]["items"].as_array().unwrap().len(), 1);
     assert_eq!(work_json["expected"]["items"][0]["id"], "E-001");
     assert!(work_json["baseline"]["base_commit"].as_str().is_some());
@@ -226,8 +231,9 @@ fn test_instruction_preserved_verbatim() {
     assert_eq!(out.status.code(), Some(0));
     let work_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
 
-    let work_raw = fs::read_to_string(env.work_dir(&work_id).join("work.json")).unwrap();
-    let work_json: Value = serde_json::from_str(&work_raw).unwrap();
+    let bundle_raw = fs::read_to_string(env.work_file(&work_id)).unwrap();
+    let bundle_json: Value = serde_json::from_str(&bundle_raw).unwrap();
+    let work_json = &bundle_json["work"];
     assert_eq!(work_json["instruction"].as_str().unwrap(), instruction);
     assert_eq!(work_json["specs"][0]["content"], "正式仕様 v1.0\n");
     assert_eq!(work_json["external_ref"], "REF-001");
@@ -388,8 +394,24 @@ fn test_pass_when_all_requirements_satisfied() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("# FIDEL Report"));
     assert!(stdout.contains("- Result: PASS"));
-    assert!(env.work_dir(&work_id).join("report.md").exists());
-    assert!(env.work_dir(&work_id).join("report.json").exists());
+
+    // Verify all persisted data is consolidated into a single fidel/<WORK_ID>.json file
+    let entries: Vec<String> = fs::read_dir(env.fidel_data_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![format!("{work_id}.json")]);
+
+    let bundle_raw = fs::read_to_string(env.work_file(&work_id)).unwrap();
+    let bundle: Value = serde_json::from_str(&bundle_raw).unwrap();
+    assert!(bundle["work"].is_object());
+    assert!(bundle["snapshot"].is_object());
+    assert!(bundle["review"].is_object());
+    assert_eq!(bundle["report"]["summary"]["result"], "PASS");
+    assert!(bundle["report_markdown"]
+        .as_str()
+        .unwrap()
+        .contains("# FIDEL Report"));
 }
 
 #[test]
@@ -885,12 +907,14 @@ fn test_verification_data_not_mixed_into_target_repo() {
     let out = env.check_with_review(&work_id, review);
     assert_eq!(out.status.code(), Some(0));
 
-    // Check target repo contains ONLY expected tracked files, no work.json/snapshot.json/review.json/report.md
+    // Check target repo contains ONLY expected tracked files, no persisted verification bundle
     let entries: Vec<String> = fs::read_dir(&env.repo)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    let bundle_name = format!("{work_id}.json");
     for forbidden in [
+        bundle_name.as_str(),
         "work.json",
         "snapshot.json",
         "review.json",

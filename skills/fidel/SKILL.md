@@ -55,8 +55,8 @@ Reviewerには原則として以下のみを渡す。
 - ユーザー指示の原本
 - 対象Ticket（外部参照IDを含む）
 - 適用される正式仕様
-- 作業前に固定した想定実装項目（`work.json`）
-- 実際のGit差分・成果物（`snapshot.json`）
+- 作業前に固定した想定実装項目（`fidel/<WORK_ID>.json` の `work`）
+- 実際のGit差分・成果物（`fidel/<WORK_ID>.json` の `snapshot`）
 - 未実装の提案項目（存在する場合）
 
 Implementerの会話履歴、推論過程、自己評価は原則として渡さない。
@@ -101,7 +101,7 @@ Implementerの会話履歴、推論過程、自己評価は原則として渡さ
    # PR本文などを追加する場合:
    fidel collect --work <WORK_ID> --artifact pr-body.md
    ```
-8. `work.json`・`snapshot.json`・未実装のProposalのみを独立したReviewerセッションへ渡す（会話履歴・推論過程・自己評価は渡さない）。
+8. `fidel/<WORK_ID>.json`（`work`・`snapshot`）と未実装のProposalのみを独立したReviewerセッションへ渡す（会話履歴・推論過程・自己評価は渡さない）。
 9. 独立したReviewerの検証結果を待つ。
 10. FAILの場合は指摘事項を修正し、再度 `fidel collect` を実行する（`expected.json` を都合よく書き換えない）。
 11. 修正後のスナップショットに対して再度独立レビューを受ける。
@@ -114,12 +114,12 @@ Implementerの会話履歴、推論過程、自己評価は原則として渡さ
 Reviewerは通常のコード品質レビューと混同せず、指示に対する成果物の忠実性のみを検査する。成果物を変更してはならない。
 
 1. Implementerとは別の独立したセッションで開始する。
-2. `work.json` の指示原本・対象Ticket・正式仕様を確認する。
-3. `work.json` の想定実装項目（Expected）を指示原本・正式仕様と照合する（**指示原本 → Expected**）。
+2. `fidel/<WORK_ID>.json` の `work` から指示原本・対象Ticket・正式仕様を確認する。
+3. `fidel/<WORK_ID>.json` の `work.expected` を指示原本・正式仕様と照合する（**指示原本 → Expected**）。
    - 指示内容がすべて含まれているか
    - 指示されていない項目が含まれていないか（含まれていれば `unauthorized`）
    - 正式仕様を無断で拡張していないか
-4. `snapshot.json` の実際の差分・テキスト成果物から実実装項目（Actual）を意味単位で抽出する。
+4. `fidel/<WORK_ID>.json` の `snapshot`（実際の差分・テキスト成果物）から実実装項目（Actual）を意味単位で抽出する。
    - ファイル単位だけでなく、機能・動作・制約・UI項目・入出力・デフォルト値・文言・主張・テストで固定される仕様ごとに分離して評価する。
    - 要求実現に不可欠な内部実装は許可するが、新しい外部仕様の決定を内部実装として正当化してはならない。
 5. 以下の4方向の比較を必ず実施する。
@@ -127,7 +127,7 @@ Reviewerは通常のコード品質レビューと混同せず、指示に対す
    - **Expected → Actual**: 想定実装が存在し達成条件を満たしているか（漏れがあれば `missing`）
    - **Actual → 指示原本**: 実装内容に正当な根拠があるか、不要な機能・制約・既存仕様変更・無関係な情報がないか（根拠がなければ `unauthorized`）
    - **Proposal → Actual**: 提案が無断で実装・混入していないか
-6. 検証対象外の未取得・バイナリ差分（`snapshot.json` の `unverified`）がないか確認し、全差分ID（`D-001` 等）を漏れなく `actual[].evidence` でカバーする。
+6. 検証対象外の未取得・バイナリ差分（`snapshot.unverified`）がないか確認し、全差分ID（`D-001` 等）を漏れなく `actual[].evidence` でカバーする。
 7. `review.json` を生成する。
    ```json
    {
