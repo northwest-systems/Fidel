@@ -1,0 +1,544 @@
+use crate::model::{
+    ActualVerdict, ComparisonRow, ExpectedVerdict, FindingEntry, ReportData, ReportFinding,
+    ReportSummary, ReviewActualItem, ReviewExpectedItem, ReviewFile, SnapshotRecord, WorkRecord,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub fn evaluate_review(
+    work: &WorkRecord,
+    saved_snapshot: &SnapshotRecord,
+    live_snapshot: &SnapshotRecord,
+    review: &ReviewFile,
+) -> (ReportData, bool) {
+    let mut findings: Vec<ReportFinding> = Vec::new();
+    let mut passed = true;
+
+    let mut satisfied_count: usize = 0;
+    let mut missing_count: usize = 0;
+    let mut unauthorized_count: usize = 0;
+    let mut unverified_count: usize = 0;
+
+    // 1. Session separation checks (Section 5.3, 11, 17)
+    let impl_session = work
+        .implementer_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rev_session = review
+        .reviewer_session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (impl_session, rev_session) {
+        (None, None) => {
+            passed = false;
+            unverified_count += 1;
+            findings.push(ReportFinding {
+                issue: "ImplementerおよびReviewerのセッション識別情報が欠落しています".to_string(),
+                basis: "独立セッションによる検証が必須".to_string(),
+                target: "work.json / review.json".to_string(),
+                action: "Implementerと独立したReviewerの異なるセッション識別子を記録して再検証する"
+                    .to_string(),
+            });
+        }
+        (None, Some(_)) => {
+            passed = false;
+            unverified_count += 1;
+            findings.push(ReportFinding {
+                issue: "Implementerのセッション識別情報が欠落しています".to_string(),
+                basis: "独立セッションの比較にImplementerのセッション識別情報が必要".to_string(),
+                target: "work.json (implementer_session)".to_string(),
+                action: "fidel begin時に--sessionでImplementerセッション識別子を指定する"
+                    .to_string(),
+            });
+        }
+        (Some(_), None) => {
+            passed = false;
+            unverified_count += 1;
+            findings.push(ReportFinding {
+                issue: "Reviewerのセッション識別情報が欠落しています".to_string(),
+                basis: "独立したReviewerの検証結果が必須".to_string(),
+                target: "review.json (reviewer_session)".to_string(),
+                action: "独立したReviewerセッションで検証を実施しreviewer_sessionを記録する"
+                    .to_string(),
+            });
+        }
+        (Some(imp), Some(rev)) => {
+            if imp == rev {
+                passed = false;
+                unverified_count += 1;
+                findings.push(ReportFinding {
+                    issue: format!("ImplementerとReviewerのセッション識別子が同一です ({imp})"),
+                    basis: "同一セッションでの自己レビューは禁止".to_string(),
+                    target: "work.json / review.json".to_string(),
+                    action: "Implementerとは別の独立したReviewerセッションで再検証する".to_string(),
+                });
+            }
+        }
+    }
+
+    // 2. Snapshot hash and post-verification tampering checks (Section 6.3, 10, 17)
+    if review.snapshot != saved_snapshot.snapshot_hash {
+        passed = false;
+        unverified_count += 1;
+        findings.push(ReportFinding {
+            issue: "review.jsonのsnapshotハッシュがcollect時のスナップショットと一致しません"
+                .to_string(),
+            basis: format!(
+                "expected={}, review={}",
+                saved_snapshot.snapshot_hash, review.snapshot
+            ),
+            target: "review.json (snapshot)".to_string(),
+            action: "最新のsnapshot.jsonを対象に独立レビューを再実施する".to_string(),
+        });
+    }
+
+    if live_snapshot.snapshot_hash != saved_snapshot.snapshot_hash {
+        passed = false;
+        unverified_count += 1;
+        findings.push(ReportFinding {
+            issue: "検証後に成果物が変更されています（検証結果が失効しました）".to_string(),
+            basis: format!(
+                "collected={}, current={}",
+                saved_snapshot.snapshot_hash, live_snapshot.snapshot_hash
+            ),
+            target: work.baseline.workdir.clone(),
+            action: "fidel collectを再実行し、更新された成果物に対して独立レビューを再実施する"
+                .to_string(),
+        });
+    }
+
+    // 3. Build reference lookup tables
+    let expected_map: BTreeMap<&str, _> = work
+        .expected
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+
+    let diff_map: BTreeMap<&str, _> = saved_snapshot
+        .diffs
+        .iter()
+        .map(|d| (d.id.as_str(), d))
+        .collect();
+
+    let mut actual_map: BTreeMap<&str, &ReviewActualItem> = BTreeMap::new();
+    for item in &review.actual {
+        if item.id.trim().is_empty() {
+            passed = false;
+            findings.push(ReportFinding {
+                issue: "review.jsonのactualに空のIDが含まれています".to_string(),
+                basis: "全Actual項目には一意なIDが必要".to_string(),
+                target: "review.json (actual)".to_string(),
+                action: "有効な一意のActual IDを付与する".to_string(),
+            });
+            continue;
+        }
+        if actual_map.insert(item.id.as_str(), item).is_some() {
+            passed = false;
+            findings.push(ReportFinding {
+                issue: format!("review.jsonのactualに重複IDが含まれています: {}", item.id),
+                basis: "Actual IDは一意である必要がある".to_string(),
+                target: format!("review.json (actual: {})", item.id),
+                action: "重複するActual IDを修正する".to_string(),
+            });
+        }
+    }
+
+    // 4. Validate review.expected entries & reference IDs
+    let mut reviewed_expected_map: BTreeMap<&str, &ReviewExpectedItem> = BTreeMap::new();
+    for re in &review.expected {
+        if !expected_map.contains_key(re.id.as_str()) {
+            passed = false;
+            findings.push(ReportFinding {
+                issue: format!("不正なExpected参照IDが含まれています: {}", re.id),
+                basis: "work.jsonに存在しないExpected IDは参照できない".to_string(),
+                target: format!("review.json (expected: {})", re.id),
+                action: "work.jsonの想定実装項目IDと一致させる".to_string(),
+            });
+            continue;
+        }
+
+        if reviewed_expected_map.insert(re.id.as_str(), re).is_some() {
+            passed = false;
+            findings.push(ReportFinding {
+                issue: format!("review.jsonのexpectedに重複IDが含まれています: {}", re.id),
+                basis: "各Expected項目は1回のみ判定する".to_string(),
+                target: format!("review.json (expected: {})", re.id),
+                action: "重複するExpected判定を解消する".to_string(),
+            });
+            continue;
+        }
+
+        for aid in &re.actual_ids {
+            if !actual_map.contains_key(aid.as_str()) {
+                passed = false;
+                findings.push(ReportFinding {
+                    issue: format!(
+                        "Expected '{}' が存在しないActual ID '{}' を参照しています",
+                        re.id, aid
+                    ),
+                    basis: "review.jsonのactualに存在しないIDは参照できない".to_string(),
+                    target: format!("review.json (expected: {})", re.id),
+                    action: "存在するActual IDへ修正する".to_string(),
+                });
+            }
+        }
+
+        match re.verdict {
+            ExpectedVerdict::Satisfied => {
+                satisfied_count += 1;
+            }
+            ExpectedVerdict::Missing => {
+                passed = false;
+                missing_count += 1;
+                let basis = expected_map
+                    .get(re.id.as_str())
+                    .map(|e| e.basis.clone())
+                    .unwrap_or_default();
+                findings.push(ReportFinding {
+                    issue: format!(
+                        "想定実装項目が未実装です: {} ({})",
+                        re.id,
+                        if re.reason.is_empty() {
+                            "missing"
+                        } else {
+                            re.reason.as_str()
+                        }
+                    ),
+                    basis,
+                    target: re.id.clone(),
+                    action: "指示された要求を実装し再検証する".to_string(),
+                });
+            }
+            ExpectedVerdict::Unauthorized => {
+                passed = false;
+                unauthorized_count += 1;
+                let basis = expected_map
+                    .get(re.id.as_str())
+                    .map(|e| e.basis.clone())
+                    .unwrap_or_default();
+                findings.push(ReportFinding {
+                    issue: format!(
+                        "想定実装項目に未承認の仕様が含まれています: {} ({})",
+                        re.id,
+                        if re.reason.is_empty() {
+                            "unauthorized"
+                        } else {
+                            re.reason.as_str()
+                        }
+                    ),
+                    basis,
+                    target: re.id.clone(),
+                    action: "未承認仕様の実装を取り除き、必要であればProposalへ分離する"
+                        .to_string(),
+                });
+            }
+            ExpectedVerdict::Uncertain => {
+                passed = false;
+                unverified_count += 1;
+                findings.push(ReportFinding {
+                    issue: format!(
+                        "想定実装項目の検証が未確定です: {} ({})",
+                        re.id,
+                        if re.reason.is_empty() {
+                            "uncertain"
+                        } else {
+                            re.reason.as_str()
+                        }
+                    ),
+                    basis: expected_map
+                        .get(re.id.as_str())
+                        .map(|e| e.basis.clone())
+                        .unwrap_or_default(),
+                    target: re.id.clone(),
+                    action: "検証根拠を明確にして再検証する".to_string(),
+                });
+            }
+        }
+    }
+
+    // Check coverage of all Expected items from work.json
+    for exp in &work.expected.items {
+        if !reviewed_expected_map.contains_key(exp.id.as_str()) {
+            passed = false;
+            unverified_count += 1;
+            findings.push(ReportFinding {
+                issue: format!("想定実装項目が検証結果に含まれていません: {}", exp.id),
+                basis: exp.basis.clone(),
+                target: exp.id.clone(),
+                action: "すべての想定実装項目をreview.jsonで判定する".to_string(),
+            });
+        }
+    }
+
+    // 5. Validate review.actual entries, reference IDs, and diff coverage
+    let mut covered_diffs: BTreeSet<&str> = BTreeSet::new();
+    for ra in &review.actual {
+        for did in &ra.evidence {
+            if !diff_map.contains_key(did.as_str()) {
+                passed = false;
+                findings.push(ReportFinding {
+                    issue: format!(
+                        "Actual '{}' が存在しない差分ID '{}' を参照しています",
+                        ra.id, did
+                    ),
+                    basis: "snapshot.jsonに存在しない差分IDは参照できない".to_string(),
+                    target: format!("review.json (actual: {})", ra.id),
+                    action: "snapshot.jsonの有効な差分IDへ修正する".to_string(),
+                });
+            } else {
+                covered_diffs.insert(did.as_str());
+            }
+        }
+
+        for eid in &ra.expected_ids {
+            if !expected_map.contains_key(eid.as_str()) {
+                passed = false;
+                findings.push(ReportFinding {
+                    issue: format!(
+                        "Actual '{}' が存在しないExpected ID '{}' を参照しています",
+                        ra.id, eid
+                    ),
+                    basis: "work.jsonに存在しないExpected IDは参照できない".to_string(),
+                    target: format!("review.json (actual: {})", ra.id),
+                    action: "work.jsonの有効なExpected IDへ修正する".to_string(),
+                });
+            }
+        }
+
+        let target_label = if ra.evidence.is_empty() {
+            ra.id.clone()
+        } else {
+            format!("{} ({})", ra.id, ra.evidence.join(", "))
+        };
+
+        match ra.verdict {
+            ActualVerdict::Authorized => {}
+            ActualVerdict::Unauthorized => {
+                passed = false;
+                unauthorized_count += 1;
+                findings.push(ReportFinding {
+                    issue: format!(
+                        "未承認の変更が含まれています: {} - {}",
+                        ra.id, ra.description
+                    ),
+                    basis: ra
+                        .basis
+                        .clone()
+                        .unwrap_or_else(|| "指示原本および正式仕様に根拠なし".to_string()),
+                    target: target_label,
+                    action: "未承認の変更を削除し、改善案であればProposalへ分離する".to_string(),
+                });
+            }
+            ActualVerdict::Uncertain => {
+                passed = false;
+                unverified_count += 1;
+                findings.push(ReportFinding {
+                    issue: format!(
+                        "実実装項目の適合性が未確定です: {} - {}",
+                        ra.id, ra.description
+                    ),
+                    basis: ra.basis.clone().unwrap_or_else(|| "根拠未確定".to_string()),
+                    target: target_label,
+                    action: "根拠を確認して独立レビューを再実施する".to_string(),
+                });
+            }
+        }
+    }
+
+    // Check coverage of all collected diffs in snapshot.json
+    for d in &saved_snapshot.diffs {
+        if !covered_diffs.contains(d.id.as_str()) {
+            passed = false;
+            unverified_count += 1;
+            findings.push(ReportFinding {
+                issue: format!("未検証の差分が存在します: {} ({})", d.id, d.path),
+                basis: "全差分がreview.jsonのactual.evidenceで検証される必要がある".to_string(),
+                target: format!("{} ({})", d.id, d.path),
+                action: "該当差分をActual項目として抽出し適合性を判定する".to_string(),
+            });
+        }
+    }
+
+    // Check snapshot unverified items (e.g., binaries, unreadable files)
+    for u in &saved_snapshot.unverified {
+        passed = false;
+        unverified_count += 1;
+        findings.push(ReportFinding {
+            issue: format!("未検証の成果物が存在します: {} ({})", u.path, u.reason),
+            basis: "意味的な確認が困難または取得できない成果物は未検証として扱う".to_string(),
+            target: u.path.clone(),
+            action: "未検証対象を確認し、不要であれば除外・削除する".to_string(),
+        });
+    }
+
+    // 6. Include reviewer findings (any finding fails completion per Section 7.4 & 10)
+    for entry in &review.findings {
+        passed = false;
+        match entry {
+            FindingEntry::Structured(sf) => findings.push(ReportFinding {
+                issue: sf.issue.clone(),
+                basis: sf.basis.clone(),
+                target: sf.target.clone(),
+                action: sf.action.clone(),
+            }),
+            FindingEntry::Text(text) => findings.push(ReportFinding {
+                issue: text.clone(),
+                basis: "Reviewer finding".to_string(),
+                target: "-".to_string(),
+                action: "指摘事項を修正し再検証する".to_string(),
+            }),
+        }
+    }
+
+    // 7. Build Comparison table rows (Section 9)
+    let mut comparison: Vec<ComparisonRow> = Vec::new();
+    let mut linked_actual_ids: BTreeSet<&str> = BTreeSet::new();
+
+    for exp in &work.expected.items {
+        let rev_exp = reviewed_expected_map.get(exp.id.as_str()).copied();
+        let expected_cell = format!("[{}] {} (basis: {})", exp.id, exp.description, exp.basis);
+
+        let (actual_cell, actual_ref, evidence_refs, verdict_str) = match rev_exp {
+            Some(re) => {
+                let mut actual_parts = Vec::new();
+                let mut ev_refs = Vec::new();
+                let mut first_actual_ref = None;
+
+                for aid in &re.actual_ids {
+                    if let Some(ra) = actual_map.get(aid.as_str()) {
+                        linked_actual_ids.insert(ra.id.as_str());
+                        if first_actual_ref.is_none() {
+                            first_actual_ref = Some(ra.id.clone());
+                        }
+                        for ev in &ra.evidence {
+                            if !ev_refs.contains(ev) {
+                                ev_refs.push(ev.clone());
+                            }
+                        }
+                        let ev_suffix = if ra.evidence.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{}]", ra.evidence.join(", "))
+                        };
+                        actual_parts.push(format!("[{}] {}{}", ra.id, ra.description, ev_suffix));
+                    }
+                }
+
+                let actual_text = if actual_parts.is_empty() {
+                    if re.verdict == ExpectedVerdict::Missing {
+                        "未実施".to_string()
+                    } else {
+                        "-".to_string()
+                    }
+                } else {
+                    actual_parts.join("; ")
+                };
+
+                let verdict = match re.verdict {
+                    ExpectedVerdict::Satisfied => "PASS",
+                    ExpectedVerdict::Missing => "MISSING",
+                    ExpectedVerdict::Unauthorized => "UNAUTHORIZED",
+                    ExpectedVerdict::Uncertain => "UNVERIFIED",
+                };
+
+                (actual_text, first_actual_ref, ev_refs, verdict.to_string())
+            }
+            None => (
+                "未検証".to_string(),
+                None,
+                Vec::new(),
+                "UNVERIFIED".to_string(),
+            ),
+        };
+
+        comparison.push(ComparisonRow {
+            expected: expected_cell,
+            actual: actual_cell,
+            proposal: "-".to_string(),
+            verdict: verdict_str,
+            expected_ref: Some(exp.id.clone()),
+            actual_ref,
+            evidence_refs,
+        });
+    }
+
+    // Remaining Actual items not already linked under an Expected row
+    for ra in &review.actual {
+        if linked_actual_ids.contains(ra.id.as_str()) && ra.verdict == ActualVerdict::Authorized {
+            continue;
+        }
+        let ev_suffix = if ra.evidence.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", ra.evidence.join(", "))
+        };
+        let actual_cell = format!("[{}] {}{}", ra.id, ra.description, ev_suffix);
+        let expected_cell = if ra.expected_ids.is_empty() {
+            "-".to_string()
+        } else {
+            ra.expected_ids.join(", ")
+        };
+        let verdict = match ra.verdict {
+            ActualVerdict::Authorized => "PASS",
+            ActualVerdict::Unauthorized => "UNAUTHORIZED",
+            ActualVerdict::Uncertain => "UNVERIFIED",
+        };
+        comparison.push(ComparisonRow {
+            expected: expected_cell,
+            actual: actual_cell,
+            proposal: "-".to_string(),
+            verdict: verdict.to_string(),
+            expected_ref: ra.expected_ids.first().cloned(),
+            actual_ref: Some(ra.id.clone()),
+            evidence_refs: ra.evidence.clone(),
+        });
+    }
+
+    // Proposals (presence alone does NOT fail verification per Section 10 & 17)
+    for prop in &review.proposals {
+        let proposal_cell = if prop.reason.trim().is_empty() {
+            prop.description.clone()
+        } else {
+            format!("{} ({})", prop.description, prop.reason)
+        };
+        comparison.push(ComparisonRow {
+            expected: "-".to_string(),
+            actual: "-".to_string(),
+            proposal: proposal_cell,
+            verdict: "PROPOSED".to_string(),
+            expected_ref: None,
+            actual_ref: None,
+            evidence_refs: Vec::new(),
+        });
+    }
+
+    let summary = ReportSummary {
+        expected: work.expected.items.len(),
+        actual: review.actual.len(),
+        satisfied: satisfied_count,
+        missing: missing_count,
+        unauthorized: unauthorized_count,
+        unverified: unverified_count,
+        proposals: review.proposals.len(),
+        result: if passed {
+            "PASS".to_string()
+        } else {
+            "FAIL".to_string()
+        },
+    };
+
+    let report = ReportData {
+        work_id: work.work_id.clone(),
+        external_ref: work.external_ref.clone(),
+        instruction: work.instruction.clone(),
+        specs: work.specs.iter().map(|s| s.path.clone()).collect(),
+        comparison,
+        findings,
+        summary,
+    };
+
+    (report, passed)
+}
