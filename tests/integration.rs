@@ -989,3 +989,200 @@ fn test_works_standalone_without_external_task_tracker() {
     assert_eq!(json_report["summary"]["result"], "PASS");
     assert!(json_report["external_ref"].is_null());
 }
+
+#[test]
+fn test_scoped_paths_isolate_parallel_session_changes_across_begin_collect_and_check() {
+    let env = TestEnv::new("scoped_parallel", true);
+
+    // Another session already has uncommitted and untracked changes outside our scope
+    fs::write(env.repo.join("other.txt"), "parallel session edit\n").unwrap();
+    fs::write(env.repo.join("other_untracked.txt"), "parallel untracked\n").unwrap();
+
+    let inst_path = env.write_input("instruction.md", "app.txtを更新しplanned_new.txtを追加する");
+    let exp_path = env.write_input(
+        "expected.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+
+    let begin_out = env.fidel(&[
+        "begin",
+        "--instruction",
+        inst_path.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--path",
+        "app.txt",
+        "--path",
+        "planned_new.txt",
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(
+        begin_out.status.code(),
+        Some(0),
+        "scoped begin should ignore dirty files outside --path: {}",
+        String::from_utf8_lossy(&begin_out.stderr)
+    );
+    let work_id = String::from_utf8_lossy(&begin_out.stdout)
+        .trim()
+        .to_string();
+
+    // Implementer edits only scoped files while another session keeps mutating & committing elsewhere
+    fs::write(env.repo.join("app.txt"), "line1\nline2-scoped\n").unwrap();
+    fs::write(env.repo.join("planned_new.txt"), "new scoped file\n").unwrap();
+
+    fs::write(env.repo.join("other.txt"), "parallel edit 2\n").unwrap();
+    fs::write(env.repo.join("other_committed.txt"), "parallel commit\n").unwrap();
+    run_git(&env.repo, &["add", "other_committed.txt"]);
+    run_git(&env.repo, &["commit", "-m", "parallel session commit"]);
+
+    let snap = env.collect_json(&work_id, &[]);
+    let diffs = snap["diffs"].as_array().unwrap();
+    let diff_paths: Vec<&str> = diffs.iter().map(|d| d["path"].as_str().unwrap()).collect();
+    assert_eq!(diff_paths, vec!["app.txt", "planned_new.txt"]);
+
+    // Another session mutates out-of-scope files AFTER collect — check must NOT become stale
+    fs::write(env.repo.join("other.txt"), "parallel edit after collect\n").unwrap();
+    fs::write(env.repo.join("other_after.txt"), "after collect\n").unwrap();
+
+    let diff_ids: Vec<&str> = diffs.iter().map(|d| d["id"].as_str().unwrap()).collect();
+    let review = json!({
+        "snapshot": snap["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [
+            {
+                "id": "E-001",
+                "verdict": "satisfied",
+                "actual_ids": ["A-001"],
+                "reason": "スコープ内変更を確認"
+            }
+        ],
+        "actual": [
+            {
+                "id": "A-001",
+                "description": "app.txtとplanned_new.txtを更新",
+                "evidence": diff_ids,
+                "expected_ids": ["E-001"],
+                "basis": "E-001",
+                "verdict": "authorized"
+            }
+        ],
+        "proposals": [],
+        "findings": []
+    });
+    let rev_path = env.write_input(
+        "review.json",
+        &serde_json::to_string_pretty(&review).unwrap(),
+    );
+    let pass_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "out-of-scope edits after collect must not invalidate check: {}",
+        String::from_utf8_lossy(&pass_out.stdout)
+    );
+    let pass_report: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_report["summary"]["result"], "PASS");
+
+    // Mutating an IN-SCOPE file after collect must still fail as stale
+    fs::write(env.repo.join("app.txt"), "line1\nline2-tampered\n").unwrap();
+    let stale_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(stale_out.status.code(), Some(1));
+    let stale_report: Value = serde_json::from_slice(&stale_out.stdout).unwrap();
+    assert_eq!(stale_report["summary"]["result"], "FAIL");
+    assert!(stale_report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["issue"].as_str().unwrap().contains("失効")));
+}
+
+#[test]
+fn test_scoped_begin_rejects_dirty_in_scope_and_outside_repo_paths() {
+    let env = TestEnv::new("scoped_reject", true);
+    fs::write(env.repo.join("app.txt"), "dirty inside scope\n").unwrap();
+
+    let inst_path = env.write_input("instruction.md", "テスト");
+    let exp_path = env.write_input(
+        "expected.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+
+    let dirty_in_scope = env.fidel(&[
+        "begin",
+        "--instruction",
+        inst_path.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--path",
+        "app.txt",
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(dirty_in_scope.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dirty_in_scope.stderr).contains("app.txt"));
+
+    let outside = env.fidel(&[
+        "begin",
+        "--instruction",
+        inst_path.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--path",
+        "../outside.txt",
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(outside.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("outside the git repository"));
+}
+
+#[test]
+fn test_subcommand_help_is_specific_and_path_command_prints_work_file() {
+    let env = TestEnv::new("help_and_path", true);
+
+    for (sub, marker) in [
+        ("begin", "FIDEL begin"),
+        ("collect", "FIDEL collect"),
+        ("check", "FIDEL check"),
+        ("path", "FIDEL path"),
+    ] {
+        let out = env.fidel(&[sub, "--help"]);
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(marker), "{sub} --help output was:\n{text}");
+    }
+
+    let root_out = env.fidel(&["path"]);
+    assert_eq!(root_out.status.code(), Some(0));
+    let expected_dir = env.fidel_data_dir().to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        String::from_utf8_lossy(&root_out.stdout).trim(),
+        expected_dir
+    );
+
+    let work_id = env.begin_default("パス確認", default_expected(), Some("session-a"));
+    let file_out = env.fidel(&["path", "--work", &work_id]);
+    assert_eq!(file_out.status.code(), Some(0));
+    let expected_file = env.work_file(&work_id).to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        String::from_utf8_lossy(&file_out.stdout).trim(),
+        expected_file
+    );
+}

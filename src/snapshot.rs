@@ -68,10 +68,89 @@ pub fn is_text_bytes(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn canonicalize_allowing_missing(path: &Path) -> PathBuf {
+    let lexical = normalize_lexical(path);
+    let mut existing = lexical.clone();
+    let mut remainder = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|s| s.to_os_string()) else {
+            break;
+        };
+        remainder.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = if existing.exists() {
+        fs::canonicalize(&existing).unwrap_or(existing)
+    } else {
+        existing
+    };
+    for part in remainder.into_iter().rev() {
+        base.push(part);
+    }
+    normalize_lexical(&base)
+}
+
+fn resolve_scope_paths(
+    canonical_workdir: &Path,
+    canonical_git_root: &Path,
+    raw_paths: &[String],
+) -> Result<Vec<String>, CliError> {
+    let root_norm = normalize_path_str(canonical_git_root);
+    let root_trimmed = root_norm.trim_end_matches('/');
+    let root_prefix = format!("{root_trimmed}/");
+    let mut resolved_set = BTreeSet::new();
+
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError("Scope --path value must not be empty".to_string()));
+        }
+        let candidate = Path::new(trimmed);
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            canonical_workdir.join(candidate)
+        };
+        let resolved = canonicalize_allowing_missing(&joined);
+        let path_norm = normalize_path_str(&resolved);
+        let path_trimmed = path_norm.trim_end_matches('/');
+
+        let rel = if path_trimmed == root_trimmed {
+            ".".to_string()
+        } else if let Some(rest) = path_trimmed.strip_prefix(&root_prefix) {
+            rest.to_string()
+        } else {
+            return Err(CliError(format!(
+                "Scope path '{raw}' is outside the git repository '{root_trimmed}'"
+            )));
+        };
+        resolved_set.insert(rel);
+    }
+
+    Ok(resolved_set.into_iter().collect())
+}
+
 pub fn capture_baseline(
     workdir: &Path,
     artifact_paths: &[String],
-) -> Result<(BaselineState, Vec<String>), CliError> {
+    raw_scope_paths: &[String],
+) -> Result<(BaselineState, Vec<String>, Vec<String>), CliError> {
     let canonical_workdir = fs::canonicalize(workdir).map_err(|e| {
         CliError(format!(
             "Failed to resolve working directory '{}': {e}",
@@ -79,21 +158,7 @@ pub fn capture_baseline(
         ))
     })?;
 
-    let (git_root, base_commit) = if is_git_worktree(&canonical_workdir)? {
-        let status = run_git(&canonical_workdir, &["status", "--porcelain", "-z"])?;
-        if !status.status.success() {
-            return Err(CliError(format!(
-                "git status failed: {}",
-                String::from_utf8_lossy(&status.stderr).trim()
-            )));
-        }
-        if !status.stdout.is_empty() {
-            return Err(CliError(
-                "Git worktree has uncommitted or untracked changes. Clean or commit them before running `fidel begin`."
-                    .to_string(),
-            ));
-        }
-
+    let (git_root, base_commit, scope_paths) = if is_git_worktree(&canonical_workdir)? {
         let root_out = run_git(&canonical_workdir, &["rev-parse", "--show-toplevel"])?;
         if !root_out.status.success() {
             return Err(CliError(format!(
@@ -102,8 +167,42 @@ pub fn capture_baseline(
             )));
         }
         let root_str = String::from_utf8_lossy(&root_out.stdout).trim().to_string();
+        let canonical_git_root =
+            fs::canonicalize(&root_str).unwrap_or_else(|_| PathBuf::from(&root_str));
 
-        let head_out = run_git(&canonical_workdir, &["rev-parse", "HEAD"])?;
+        let scope_paths =
+            resolve_scope_paths(&canonical_workdir, &canonical_git_root, raw_scope_paths)?;
+
+        let mut status_args: Vec<&str> = vec!["status", "--porcelain", "-z"];
+        if !scope_paths.is_empty() {
+            status_args.push("-uall");
+            status_args.push("--");
+            for sp in &scope_paths {
+                status_args.push(sp.as_str());
+            }
+        }
+        let status = run_git(&canonical_git_root, &status_args)?;
+        if !status.status.success() {
+            return Err(CliError(format!(
+                "git status failed: {}",
+                String::from_utf8_lossy(&status.stderr).trim()
+            )));
+        }
+        if !status.stdout.is_empty() {
+            if scope_paths.is_empty() {
+                return Err(CliError(
+                    "Git worktree has uncommitted or untracked changes. Clean or commit them before running `fidel begin`, or specify `--path <PATH>...` to limit verification scope."
+                        .to_string(),
+                ));
+            } else {
+                return Err(CliError(format!(
+                    "Scoped paths ({}) have uncommitted or untracked changes. Clean or commit them before running `fidel begin`.",
+                    scope_paths.join(", ")
+                )));
+            }
+        }
+
+        let head_out = run_git(&canonical_git_root, &["rev-parse", "HEAD"])?;
         if !head_out.status.success() {
             return Err(CliError(format!(
                 "Failed to resolve HEAD commit (repository may have no commits yet): {}",
@@ -111,9 +210,15 @@ pub fn capture_baseline(
             )));
         }
         let commit = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-        (Some(root_str), Some(commit))
+        (Some(root_str), Some(commit), scope_paths)
     } else {
-        (None, None)
+        if !raw_scope_paths.is_empty() {
+            return Err(CliError(
+                "--path requires a Git repository; for non-Git deliverables use --artifact <FILE>"
+                    .to_string(),
+            ));
+        }
+        (None, None, Vec::new())
     };
 
     let mut target_artifacts = Vec::new();
@@ -161,7 +266,7 @@ pub fn capture_baseline(
         baseline_artifacts,
     };
 
-    Ok((baseline, target_artifacts))
+    Ok((baseline, target_artifacts, scope_paths))
 }
 
 struct RawGitChange {
@@ -354,10 +459,14 @@ pub fn collect_snapshot(
         let git_root = Path::new(git_root_str);
 
         // 1. Tracked changes from base_commit to current working tree (includes committed, staged, unstaged)
-        let raw_out = run_git(
-            git_root,
-            &["diff", "--raw", "-z", "--no-renames", base_commit],
-        )?;
+        let mut raw_args: Vec<&str> = vec!["diff", "--raw", "-z", "--no-renames", base_commit];
+        if !work.scope_paths.is_empty() {
+            raw_args.push("--");
+            for sp in &work.scope_paths {
+                raw_args.push(sp.as_str());
+            }
+        }
+        let raw_out = run_git(git_root, &raw_args)?;
         if !raw_out.status.success() {
             return Err(CliError(format!(
                 "git diff --raw failed: {}",
@@ -473,10 +582,15 @@ pub fn collect_snapshot(
         }
 
         // 2. Untracked files
-        let untracked_out = run_git(
-            git_root,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )?;
+        let mut untracked_args: Vec<&str> =
+            vec!["ls-files", "--others", "--exclude-standard", "-z"];
+        if !work.scope_paths.is_empty() {
+            untracked_args.push("--");
+            for sp in &work.scope_paths {
+                untracked_args.push(sp.as_str());
+            }
+        }
+        let untracked_out = run_git(git_root, &untracked_args)?;
         if !untracked_out.status.success() {
             return Err(CliError(format!(
                 "git ls-files failed: {}",

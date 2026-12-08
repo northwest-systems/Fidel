@@ -114,6 +114,8 @@ pub struct WorkRecord {
     pub implementer_session: Option<String>,
     pub baseline: BaselineState,
     pub target_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
