@@ -4,22 +4,28 @@ mod review;
 mod snapshot;
 
 use model::{
-    data_root_dir, generate_work_id, read_json_file, work_file, write_json_file, CliError,
-    ExpectedFile, ReviewFile, SpecDocument, WorkBundle, WorkRecord,
+    data_root_dir, generate_work_id, read_json_file, work_file, write_json_file, AmendmentRecord,
+    CliError, ExpectedFile, ReviewFile, SpecDocument, WorkBundle, WorkRecord,
 };
 use report::{render_json, render_markdown};
 use review::evaluate_review;
-use snapshot::{capture_baseline, collect_live_snapshot, collect_snapshot, normalize_path_str};
+use snapshot::{
+    capture_baseline, collect_live_snapshot, collect_snapshot, normalize_path_str,
+    resolve_additional_scope_paths,
+};
+use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn usage() -> &'static str {
     "FIDEL - Fidelity verification CLI
 
 USAGE:
   fidel begin --instruction <FILE> --expected <FILE> [--spec <FILE>]... [--path <PATH>]... [--external-ref <ID>] [--session <ID>] [--artifact <FILE>]...
+  fidel amend --work <WORK_ID> --instruction <FILE> [--expected <FILE>] [--supersede <ID>]... [--path <PATH>]... [--spec <FILE>]...
   fidel collect --work <WORK_ID> [--artifact <FILE>]...
   fidel check --work <WORK_ID> --review <FILE> [--format markdown|json]
   fidel path [--work <WORK_ID>]
@@ -64,6 +70,30 @@ OUTPUT:
     macOS      ~/Library/Application Support/fidel/<WORK_ID>.json
     Windows    %LOCALAPPDATA%\\fidel\\<WORK_ID>.json
   Use `fidel path --work <WORK_ID>` to print the exact bundle path."
+}
+
+fn usage_amend() -> &'static str {
+    "FIDEL amend - Append a user-directed requirement addition or change without overwriting history
+
+USAGE:
+  fidel amend --work <WORK_ID> --instruction <FILE> [OPTIONS]
+
+REQUIRED:
+  --work <WORK_ID>      Work ID printed by `fidel begin`
+  --instruction <FILE>  Verbatim user amendment/addition instruction (must be non-empty)
+
+OPTIONS (at least one change required):
+  --expected <FILE>     JSON file of additional Expected items (IDs must be new and unique)
+  --supersede <ID>      Mark an active Expected ID as superseded by this amendment (repeatable)
+  --path <PATH>         Expand Git --path scope for scoped works (repeatable; cannot narrow whole-repo scope)
+  --spec <FILE>         Additional official specification file to snapshot (repeatable)
+  -h, --help            Show this help
+
+BEHAVIOR:
+  - Preserves original instruction, original expected items, and base_commit verbatim.
+  - Appends an immutable AMD-NNN record to `work.amendments[]` so the independent Reviewer can
+    verify that every added/superseded requirement is grounded in the user's amendment instruction.
+  - Invalidates any prior snapshot/review; run `fidel collect` and independent review again."
 }
 
 fn usage_collect() -> &'static str {
@@ -201,6 +231,7 @@ fn cmd_begin(args: &[String]) -> Result<ExitCode, CliError> {
         baseline,
         target_artifacts,
         scope_paths: resolved_scope_paths,
+        amendments: Vec::new(),
     };
 
     let bundle = WorkBundle {
@@ -213,6 +244,174 @@ fn cmd_begin(args: &[String]) -> Result<ExitCode, CliError> {
     write_json_file(&bundle_path, &bundle)?;
 
     println!("{work_id}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_amend(args: &[String]) -> Result<ExitCode, CliError> {
+    let mut work_id: Option<String> = None;
+    let mut instruction_path: Option<String> = None;
+    let mut expected_path: Option<String> = None;
+    let mut supersede_ids: Vec<String> = Vec::new();
+    let mut scope_paths: Vec<String> = Vec::new();
+    let mut spec_paths: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--work" => work_id = Some(next_value(args, &mut i, "--work")?),
+            "--instruction" => instruction_path = Some(next_value(args, &mut i, "--instruction")?),
+            "--expected" => expected_path = Some(next_value(args, &mut i, "--expected")?),
+            "--supersede" => supersede_ids.push(next_value(args, &mut i, "--supersede")?),
+            "--path" => scope_paths.push(next_value(args, &mut i, "--path")?),
+            "--spec" => spec_paths.push(next_value(args, &mut i, "--spec")?),
+            "-h" | "--help" => {
+                println!("{}", usage_amend());
+                return Ok(ExitCode::SUCCESS);
+            }
+            other => {
+                return Err(CliError(format!("Unknown argument for amend: {other}")));
+            }
+        }
+        i += 1;
+    }
+
+    let work_id = work_id.ok_or_else(|| CliError("Missing required --work <WORK_ID>".into()))?;
+    let instruction_file =
+        instruction_path.ok_or_else(|| CliError("Missing required --instruction <FILE>".into()))?;
+    if expected_path.is_none()
+        && supersede_ids.is_empty()
+        && scope_paths.is_empty()
+        && spec_paths.is_empty()
+    {
+        return Err(CliError(
+            "amend requires at least one of --expected, --supersede, --path, or --spec".into(),
+        ));
+    }
+
+    let instruction = fs::read_to_string(&instruction_file).map_err(|e| {
+        CliError(format!(
+            "Failed to read amendment instruction file '{instruction_file}': {e}"
+        ))
+    })?;
+    if instruction.trim().is_empty() {
+        return Err(CliError(
+            "Amendment --instruction file must not be empty".into(),
+        ));
+    }
+
+    let bundle_path = work_file(&work_id)?;
+    let mut bundle: WorkBundle = read_json_file(&bundle_path)?;
+
+    let existing_ids: HashSet<String> = bundle
+        .work
+        .all_expected_items()
+        .into_iter()
+        .map(|item| item.id.clone())
+        .collect();
+    let active_ids: HashSet<String> = bundle
+        .work
+        .active_expected_items()
+        .into_iter()
+        .map(|item| item.id.clone())
+        .collect();
+
+    let added_expected = if let Some(exp_file) = &expected_path {
+        let parsed: ExpectedFile = read_json_file(&PathBuf::from(exp_file))?;
+        parsed.validate()?;
+        for item in &parsed.items {
+            if existing_ids.contains(&item.id) {
+                return Err(CliError(format!(
+                    "Amendment expected item '{}' already exists; use a new ID and --supersede if replacing",
+                    item.id
+                )));
+            }
+        }
+        parsed.items
+    } else {
+        Vec::new()
+    };
+
+    let mut dedup_supersede = Vec::new();
+    let mut seen_supersede = HashSet::new();
+    for id in supersede_ids {
+        if !active_ids.contains(&id) {
+            return Err(CliError(format!(
+                "Cannot supersede '{id}': not an active Expected ID"
+            )));
+        }
+        if seen_supersede.insert(id.clone()) {
+            dedup_supersede.push(id);
+        }
+    }
+
+    let added_scope_paths = if !scope_paths.is_empty() {
+        if bundle.work.scope_paths.is_empty() {
+            return Err(CliError(
+                "Cannot add --path to a whole-repository work (would narrow verification scope mid-work)"
+                    .into(),
+            ));
+        }
+        let workdir = PathBuf::from(&bundle.work.baseline.workdir);
+        let resolved = resolve_additional_scope_paths(
+            &workdir,
+            bundle.work.baseline.git_root.as_deref(),
+            &scope_paths,
+        )?;
+        let mut merged: BTreeSet<String> = bundle.work.scope_paths.iter().cloned().collect();
+        let mut newly_added = Vec::new();
+        for p in resolved {
+            if merged.insert(p.clone()) {
+                newly_added.push(p);
+            }
+        }
+        bundle.work.scope_paths = merged.into_iter().collect();
+        newly_added
+    } else {
+        Vec::new()
+    };
+
+    let mut added_specs = Vec::new();
+    for sp in spec_paths {
+        let content = fs::read_to_string(&sp)
+            .map_err(|e| CliError(format!("Failed to read spec file '{sp}': {e}")))?;
+        added_specs.push(SpecDocument {
+            path: normalize_path_str(&PathBuf::from(&sp)),
+            content,
+        });
+    }
+
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| CliError(format!("System clock error: {e}")))?
+        .as_secs();
+    let amendment_id = format!("AMD-{:03}", bundle.work.amendments.len() + 1);
+    bundle.work.amendments.push(AmendmentRecord {
+        id: amendment_id.clone(),
+        instruction_path: normalize_path_str(&PathBuf::from(&instruction_file)),
+        instruction,
+        added_expected,
+        superseded_expected_ids: dedup_supersede.clone(),
+        added_scope_paths: added_scope_paths.clone(),
+        added_specs,
+        created_at_epoch: now_epoch,
+    });
+
+    // Invalidate any prior snapshot/review so updated scope/requirements must be re-collected and re-reviewed.
+    bundle.snapshot = None;
+    bundle.review = None;
+    bundle.report = None;
+    bundle.report_markdown = None;
+    write_json_file(&bundle_path, &bundle)?;
+
+    let output = serde_json::json!({
+        "work_id": bundle.work.work_id,
+        "amendment_id": amendment_id,
+        "active_expected": bundle.work.active_expected_items().len(),
+        "superseded": dedup_supersede,
+        "scope_paths": bundle.work.scope_paths,
+        "work_file": normalize_path_str(&bundle_path)
+    });
+    println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -359,6 +558,7 @@ fn run() -> Result<ExitCode, CliError> {
 
     match cmd.as_str() {
         "begin" => cmd_begin(&args[1..]),
+        "amend" => cmd_amend(&args[1..]),
         "collect" => cmd_collect(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "path" => cmd_path(&args[1..]),

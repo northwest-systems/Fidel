@@ -146,6 +146,30 @@ fn resolve_scope_paths(
     Ok(resolved_set.into_iter().collect())
 }
 
+pub fn resolve_additional_scope_paths(
+    workdir: &Path,
+    git_root: Option<&str>,
+    raw_paths: &[String],
+) -> Result<Vec<String>, CliError> {
+    if raw_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(root_str) = git_root else {
+        return Err(CliError(
+            "--path requires a Git repository; for non-Git deliverables use --artifact <FILE>"
+                .to_string(),
+        ));
+    };
+    let canonical_workdir = fs::canonicalize(workdir).map_err(|e| {
+        CliError(format!(
+            "Failed to resolve working directory '{}': {e}",
+            workdir.display()
+        ))
+    })?;
+    let canonical_git_root = fs::canonicalize(root_str).unwrap_or_else(|_| PathBuf::from(root_str));
+    resolve_scope_paths(&canonical_workdir, &canonical_git_root, raw_paths)
+}
+
 pub fn capture_baseline(
     workdir: &Path,
     artifact_paths: &[String],

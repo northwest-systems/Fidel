@@ -1186,3 +1186,195 @@ fn test_subcommand_help_is_specific_and_path_command_prints_work_file() {
         expected_file
     );
 }
+
+#[test]
+fn test_amend_adds_and_supersedes_requirements_mid_work_without_losing_baseline() {
+    let env = TestEnv::new("amend_mid_work", true);
+    fs::write(env.repo.join("extra.txt"), "extra baseline\n").unwrap();
+    run_git(&env.repo, &["add", "extra.txt"]);
+    run_git(&env.repo, &["commit", "-m", "add extra.txt"]);
+
+    let inst_path = env.write_input("instruction.md", "app.txtを更新する");
+    let exp_path = env.write_input(
+        "expected.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+    let begin_out = env.fidel(&[
+        "begin",
+        "--instruction",
+        inst_path.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--path",
+        "app.txt",
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(begin_out.status.code(), Some(0));
+    let work_id = String::from_utf8_lossy(&begin_out.stdout)
+        .trim()
+        .to_string();
+
+    // Implementer starts editing app.txt (worktree is now dirty!)
+    fs::write(env.repo.join("app.txt"), "line1\nline2-v1\n").unwrap();
+    let _snap1 = env.collect_json(&work_id, &[]);
+
+    // Mid-work, user changes E-001 and adds extra.txt update!
+    let amend_inst = env.write_input(
+        "amend-1.md",
+        "追加指示: app.txtはline2-v2にし、extra.txtも更新してください",
+    );
+    let amend_exp = env.write_input(
+        "amend-1-expected.json",
+        &serde_json::to_string_pretty(&json!({
+            "items": [
+                {
+                    "id": "E-002",
+                    "description": "app.txtをline2-v2へ更新する",
+                    "basis": "amend-1.md",
+                    "verification": "diff確認"
+                },
+                {
+                    "id": "E-003",
+                    "description": "extra.txtを更新する",
+                    "basis": "amend-1.md",
+                    "verification": "diff確認"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    let amend_out = env.fidel(&[
+        "amend",
+        "--work",
+        &work_id,
+        "--instruction",
+        amend_inst.to_str().unwrap(),
+        "--expected",
+        amend_exp.to_str().unwrap(),
+        "--supersede",
+        "E-001",
+        "--path",
+        "extra.txt",
+    ]);
+    assert_eq!(
+        amend_out.status.code(),
+        Some(0),
+        "amend failed: {}",
+        String::from_utf8_lossy(&amend_out.stderr)
+    );
+    let amend_json: Value = serde_json::from_slice(&amend_out.stdout).unwrap();
+    assert_eq!(amend_json["amendment_id"], "AMD-001");
+    assert_eq!(amend_json["active_expected"], 2);
+
+    // Original instruction and E-001 remain preserved verbatim; old snapshot was invalidated
+    let bundle_after_amend: Value =
+        serde_json::from_str(&fs::read_to_string(env.work_file(&work_id)).unwrap()).unwrap();
+    assert_eq!(
+        bundle_after_amend["work"]["instruction"],
+        "app.txtを更新する"
+    );
+    assert_eq!(
+        bundle_after_amend["work"]["expected"]["items"][0]["id"],
+        "E-001"
+    );
+    assert!(bundle_after_amend["snapshot"].is_null());
+
+    // Implementer completes amended changes
+    fs::write(env.repo.join("app.txt"), "line1\nline2-v2\n").unwrap();
+    fs::write(env.repo.join("extra.txt"), "extra updated\n").unwrap();
+    let snap2 = env.collect_json(&work_id, &[]);
+    let diffs = snap2["diffs"].as_array().unwrap();
+    assert_eq!(diffs.len(), 2);
+
+    let review = json!({
+        "snapshot": snap2["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [
+            {"id": "E-002", "verdict": "satisfied", "actual_ids": ["A-001"], "reason": "amend-1.md確認"},
+            {"id": "E-003", "verdict": "satisfied", "actual_ids": ["A-002"], "reason": "amend-1.md確認"}
+        ],
+        "actual": [
+            {"id": "A-001", "description": "app.txt更新", "evidence": [diffs[0]["id"]], "expected_ids": ["E-002"], "basis": "E-002", "verdict": "authorized"},
+            {"id": "A-002", "description": "extra.txt更新", "evidence": [diffs[1]["id"]], "expected_ids": ["E-003"], "basis": "E-003", "verdict": "authorized"}
+        ],
+        "proposals": [],
+        "findings": []
+    });
+    let rev_path = env.write_input(
+        "review.json",
+        &serde_json::to_string_pretty(&review).unwrap(),
+    );
+    let check_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        check_out.status.code(),
+        Some(0),
+        "amended check failed:\n{}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+    let md = String::from_utf8_lossy(&check_out.stdout);
+    assert!(md.contains("## Amendments"), "{md}");
+    assert!(md.contains("### AMD-001"), "{md}");
+    assert!(md.contains("SUPERSEDED (AMD-001)"), "{md}");
+}
+
+#[test]
+fn test_amend_rejects_duplicate_ids_unknown_supersede_and_scope_narrowing() {
+    let env = TestEnv::new("amend_guards", true);
+    let work_id = env.begin_default("初期指示", default_expected(), Some("session-a"));
+    let amend_inst = env.write_input("amend.md", "追加指示");
+
+    // 1. Duplicate ID E-001 must be rejected
+    let dup_exp = env.write_input(
+        "dup.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+    let dup_out = env.fidel(&[
+        "amend",
+        "--work",
+        &work_id,
+        "--instruction",
+        amend_inst.to_str().unwrap(),
+        "--expected",
+        dup_exp.to_str().unwrap(),
+    ]);
+    assert_eq!(dup_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup_out.stderr).contains("already exists"));
+
+    // 2. Unknown --supersede ID must be rejected
+    let bad_sup = env.fidel(&[
+        "amend",
+        "--work",
+        &work_id,
+        "--instruction",
+        amend_inst.to_str().unwrap(),
+        "--supersede",
+        "E-999",
+    ]);
+    assert_eq!(bad_sup.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_sup.stderr).contains("not an active Expected ID"));
+
+    // 3. Adding --path to a whole-repo work (scope narrowing loophole) must be rejected
+    let narrow = env.fidel(&[
+        "amend",
+        "--work",
+        &work_id,
+        "--instruction",
+        amend_inst.to_str().unwrap(),
+        "--path",
+        "app.txt",
+    ]);
+    assert_eq!(narrow.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&narrow.stderr).contains("narrow verification scope"));
+
+    // 4. `amend --help` shows dedicated help
+    let help = env.fidel(&["amend", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("FIDEL amend"));
+}

@@ -39,6 +39,13 @@ WORK_ID=$(fidel begin \
   --session session-a)
 fidel path --work "$WORK_ID"
 
+# 途中でのユーザー要件追加・変更がある場合（元の履歴を保持して追記）
+fidel amend --work "$WORK_ID" \
+  --instruction /tmp/fidel-work/amend-1.md \
+  --expected /tmp/fidel-work/amend-1-expected.json \
+  --supersede E-001 \
+  --path src/extra.rs
+
 # 2. 指示された内容のみを実装したあと、実差分・テキスト成果物を取得する（Implementer）
 fidel collect --work "$WORK_ID" --artifact /tmp/fidel-work/pr-body.md
 
@@ -46,7 +53,7 @@ fidel collect --work "$WORK_ID" --artifact /tmp/fidel-work/pr-body.md
 fidel check --work "$WORK_ID" --review /tmp/fidel-work/review.json
 ```
 
-検証データ（`work`・`snapshot`・`review`・`report`・`report_markdown`）はすべて対象リポジトリ外の OS 標準データ領域（`fidel path --work <WORK_ID>` で実パス確認可能）の 1 ファイルへまとめて保存されます。JSON 形式で標準出力する場合は `--format json` を指定します。各サブコマンドの詳細は `fidel <begin|collect|check|path> --help` で確認できます。
+検証データ（`work`・`snapshot`・`review`・`report`・`report_markdown`）はすべて対象リポジトリ外の OS 標準データ領域（`fidel path --work <WORK_ID>` で実パス確認可能）の 1 ファイルへまとめて保存されます。JSON 形式で標準出力する場合は `--format json` を指定します。各サブコマンドの詳細は `fidel <begin|amend|collect|check|path> --help` で確認できます。
 
 ## フォルダ構造
 
@@ -62,7 +69,7 @@ Fidel/
 │   └── fidel/                 # FIDEL 用 Skill ディレクトリ
 │       └── SKILL.md           # Implementer / 独立 Reviewer の手順・比較規則
 ├── src/                       # Rust CLI ソースコード
-│   ├── main.rs                # CLI エントリポイント（begin / collect / check / path）
+│   ├── main.rs                # CLI エントリポイント（begin / amend / collect / check / path）
 │   ├── model.rs               # データモデルおよび 1 ファイル保存（fidel/<WORK_ID>.json）
 │   ├── report.rs              # Markdown / JSON レポート生成
 │   ├── review.rs              # 検証結果の整合性確認・セッション分離・完了判定

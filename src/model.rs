@@ -104,6 +104,22 @@ pub struct BaselineState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmendmentRecord {
+    pub id: String,
+    pub instruction_path: String,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_expected: Vec<ExpectedItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_expected_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_scope_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_specs: Vec<SpecDocument>,
+    pub created_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkRecord {
     pub work_id: String,
     pub external_ref: Option<String>,
@@ -116,6 +132,36 @@ pub struct WorkRecord {
     pub target_artifacts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amendments: Vec<AmendmentRecord>,
+}
+
+impl WorkRecord {
+    pub fn all_expected_items(&self) -> Vec<&ExpectedItem> {
+        let mut items: Vec<&ExpectedItem> = self.expected.items.iter().collect();
+        for amend in &self.amendments {
+            items.extend(amend.added_expected.iter());
+        }
+        items
+    }
+
+    pub fn superseded_map(&self) -> std::collections::BTreeMap<&str, &str> {
+        let mut map = std::collections::BTreeMap::new();
+        for amend in &self.amendments {
+            for id in &amend.superseded_expected_ids {
+                map.insert(id.as_str(), amend.id.as_str());
+            }
+        }
+        map
+    }
+
+    pub fn active_expected_items(&self) -> Vec<&ExpectedItem> {
+        let superseded = self.superseded_map();
+        self.all_expected_items()
+            .into_iter()
+            .filter(|item| !superseded.contains_key(item.id.as_str()))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +312,8 @@ pub struct ReportData {
     pub work_id: String,
     pub external_ref: Option<String>,
     pub instruction: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amendments: Vec<AmendmentRecord>,
     pub specs: Vec<String>,
     pub comparison: Vec<ComparisonRow>,
     pub findings: Vec<ReportFinding>,

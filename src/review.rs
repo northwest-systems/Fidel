@@ -109,12 +109,14 @@ pub fn evaluate_review(
         });
     }
 
-    // 3. Build reference lookup tables
-    let expected_map: BTreeMap<&str, _> = work
-        .expected
-        .items
+    // 3. Build reference lookup tables (including append-only amendments)
+    let all_expected = work.all_expected_items();
+    let superseded_map = work.superseded_map();
+    let active_expected = work.active_expected_items();
+
+    let expected_map: BTreeMap<&str, _> = all_expected
         .iter()
-        .map(|item| (item.id.as_str(), item))
+        .map(|item| (item.id.as_str(), *item))
         .collect();
 
     let diff_map: BTreeMap<&str, _> = saved_snapshot
@@ -259,8 +261,8 @@ pub fn evaluate_review(
         }
     }
 
-    // Check coverage of all Expected items from work.json
-    for exp in &work.expected.items {
+    // Check coverage of all active Expected items (original + amended, excluding superseded)
+    for exp in &active_expected {
         if !reviewed_expected_map.contains_key(exp.id.as_str()) {
             passed = false;
             unverified_count += 1;
@@ -268,7 +270,7 @@ pub fn evaluate_review(
                 issue: format!("想定実装項目が検証結果に含まれていません: {}", exp.id),
                 basis: exp.basis.clone(),
                 target: exp.id.clone(),
-                action: "すべての想定実装項目をreview.jsonで判定する".to_string(),
+                action: "すべての有効な想定実装項目をreview.jsonで判定する".to_string(),
             });
         }
     }
@@ -397,9 +399,36 @@ pub fn evaluate_review(
     let mut comparison: Vec<ComparisonRow> = Vec::new();
     let mut linked_actual_ids: BTreeSet<&str> = BTreeSet::new();
 
-    for exp in &work.expected.items {
+    for exp in &all_expected {
         let rev_exp = reviewed_expected_map.get(exp.id.as_str()).copied();
         let expected_cell = format!("[{}] {} (basis: {})", exp.id, exp.description, exp.basis);
+
+        if let Some(amd_id) = superseded_map.get(exp.id.as_str()) {
+            if let Some(re) = rev_exp {
+                if re.verdict == ExpectedVerdict::Unauthorized {
+                    comparison.push(ComparisonRow {
+                        expected: expected_cell,
+                        actual: "-".to_string(),
+                        proposal: "-".to_string(),
+                        verdict: "UNAUTHORIZED".to_string(),
+                        expected_ref: Some(exp.id.clone()),
+                        actual_ref: None,
+                        evidence_refs: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+            comparison.push(ComparisonRow {
+                expected: expected_cell,
+                actual: "-".to_string(),
+                proposal: "-".to_string(),
+                verdict: format!("SUPERSEDED ({amd_id})"),
+                expected_ref: Some(exp.id.clone()),
+                actual_ref: None,
+                evidence_refs: Vec::new(),
+            });
+            continue;
+        }
 
         let (actual_cell, actual_ref, evidence_refs, verdict_str) = match rev_exp {
             Some(re) => {
@@ -516,7 +545,7 @@ pub fn evaluate_review(
     }
 
     let summary = ReportSummary {
-        expected: work.expected.items.len(),
+        expected: active_expected.len(),
         actual: review.actual.len(),
         satisfied: satisfied_count,
         missing: missing_count,
@@ -530,11 +559,21 @@ pub fn evaluate_review(
         },
     };
 
+    let mut specs: Vec<String> = work.specs.iter().map(|s| s.path.clone()).collect();
+    for amend in &work.amendments {
+        for s in &amend.added_specs {
+            if !specs.contains(&s.path) {
+                specs.push(s.path.clone());
+            }
+        }
+    }
+
     let report = ReportData {
         work_id: work.work_id.clone(),
         external_ref: work.external_ref.clone(),
         instruction: work.instruction.clone(),
-        specs: work.specs.iter().map(|s| s.path.clone()).collect(),
+        amendments: work.amendments.clone(),
+        specs,
         comparison,
         findings,
         summary,
