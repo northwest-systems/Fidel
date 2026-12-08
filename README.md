@@ -53,9 +53,11 @@ fidel collect --work "$WORK_ID" --artifact /tmp/fidel-work/pr-body.md
 fidel check --work "$WORK_ID" --review /tmp/fidel-work/review.json
 # 不足・過剰の必要な差分だけを出力する場合:
 fidel check --work "$WORK_ID" --review /tmp/fidel-work/review.json --format delta
+# ブラウザで確認できる比較表 HTML を出力する場合:
+fidel check --work "$WORK_ID" --review /tmp/fidel-work/review.json --format html > /tmp/fidel-work/report.html
 ```
 
-検証データ（`work`・`snapshot`・`review`・`report`・`report_markdown`）はすべて対象リポジトリ外の OS 標準データ領域（`fidel path --work <WORK_ID>` で実パス確認可能）の 1 ファイルへまとめて保存されます。出力形式は `--format markdown`（既定、FAIL 時は先頭に `## Required Delta` を表示）・`--format delta`（不足・過剰・充足済みのみ）・`--format json` を選べます。各サブコマンドの詳細は `fidel <begin|amend|collect|check|path> --help` で確認できます。
+検証データ（`work`・`snapshot`・`review`・`report`・`report_markdown`）はすべて対象リポジトリ外の OS 標準データ領域（`fidel path --work <WORK_ID>` で実パス確認可能）の 1 ファイルへまとめて保存されます。出力形式は `--format markdown`（既定、FAIL 時は先頭に `## Required Delta` を表示）・`--format delta`（不足・過剰・充足済みのみ）・`--format html`（単一ファイル比較表 UI）・`--format json` を選べます。各サブコマンドの詳細は `fidel <begin|amend|collect|check|path> --help` で確認できます。
 
 ## フォルダ構造
 

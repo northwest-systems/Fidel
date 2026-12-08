@@ -177,6 +177,10 @@ pub fn evaluate_review(
     let all_expected = work.all_expected_items();
     let superseded_map = work.superseded_map();
     let active_expected = work.active_expected_items();
+    let active_expected_ids: BTreeSet<&str> = active_expected
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
 
     let expected_map: BTreeMap<&str, _> = all_expected
         .iter()
@@ -193,54 +197,93 @@ pub fn evaluate_review(
     for item in &review.actual {
         if item.id.trim().is_empty() {
             passed = false;
-            findings.push(ReportFinding {
+            unverified_count += 1;
+            let f = ReportFinding {
                 issue: "review.jsonのactualに空のIDが含まれています".to_string(),
                 basis: "全Actual項目には一意なIDが必要".to_string(),
                 target: "review.json (actual)".to_string(),
                 action: "有効な一意のActual IDを付与する".to_string(),
+            };
+            delta.unresolved.push(DeltaItem {
+                id: "SCHEMA".to_string(),
+                summary: f.issue.clone(),
+                files: Vec::new(),
+                reason: f.basis.clone(),
+                action: f.action.clone(),
             });
+            findings.push(f);
             continue;
         }
         if actual_map.insert(item.id.as_str(), item).is_some() {
             passed = false;
-            findings.push(ReportFinding {
+            unverified_count += 1;
+            let f = ReportFinding {
                 issue: format!("review.jsonのactualに重複IDが含まれています: {}", item.id),
                 basis: "Actual IDは一意である必要がある".to_string(),
                 target: format!("review.json (actual: {})", item.id),
                 action: "重複するActual IDを修正する".to_string(),
+            };
+            delta.unresolved.push(DeltaItem {
+                id: item.id.clone(),
+                summary: f.issue.clone(),
+                files: Vec::new(),
+                reason: f.basis.clone(),
+                action: f.action.clone(),
             });
+            findings.push(f);
         }
     }
 
     // 4. Validate review.expected entries & reference IDs
     let mut reviewed_expected_map: BTreeMap<&str, &ReviewExpectedItem> = BTreeMap::new();
+    let mut active_linked_actual_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut unauthorized_expected_actual_ids: BTreeSet<&str> = BTreeSet::new();
     for re in &review.expected {
         if !expected_map.contains_key(re.id.as_str()) {
             passed = false;
-            findings.push(ReportFinding {
+            unverified_count += 1;
+            let f = ReportFinding {
                 issue: format!("不正なExpected参照IDが含まれています: {}", re.id),
                 basis: "保存済みworkに存在しないExpected IDは参照できない".to_string(),
                 target: format!("review.expected ({})", re.id),
                 action: "保存済みworkの想定実装項目IDと一致させる".to_string(),
+            };
+            delta.unresolved.push(DeltaItem {
+                id: re.id.clone(),
+                summary: f.issue.clone(),
+                files: Vec::new(),
+                reason: f.basis.clone(),
+                action: f.action.clone(),
             });
+            findings.push(f);
             continue;
         }
 
         if reviewed_expected_map.insert(re.id.as_str(), re).is_some() {
             passed = false;
-            findings.push(ReportFinding {
+            unverified_count += 1;
+            let f = ReportFinding {
                 issue: format!("review.jsonのexpectedに重複IDが含まれています: {}", re.id),
                 basis: "各Expected項目は1回のみ判定する".to_string(),
                 target: format!("review.json (expected: {})", re.id),
                 action: "重複するExpected判定を解消する".to_string(),
+            };
+            delta.unresolved.push(DeltaItem {
+                id: re.id.clone(),
+                summary: f.issue.clone(),
+                files: Vec::new(),
+                reason: f.basis.clone(),
+                action: f.action.clone(),
             });
+            findings.push(f);
             continue;
         }
 
         for aid in &re.actual_ids {
             if !actual_map.contains_key(aid.as_str()) {
                 passed = false;
-                findings.push(ReportFinding {
+                unverified_count += 1;
+                let f = ReportFinding {
                     issue: format!(
                         "Expected '{}' が存在しないActual ID '{}' を参照しています",
                         re.id, aid
@@ -248,7 +291,49 @@ pub fn evaluate_review(
                     basis: "review.jsonのactualに存在しないIDは参照できない".to_string(),
                     target: format!("review.json (expected: {})", re.id),
                     action: "存在するActual IDへ修正する".to_string(),
+                };
+                delta.unresolved.push(DeltaItem {
+                    id: re.id.clone(),
+                    summary: f.issue.clone(),
+                    files: Vec::new(),
+                    reason: f.basis.clone(),
+                    action: f.action.clone(),
                 });
+                findings.push(f);
+            }
+        }
+
+        // Superseded Expected items may only be flagged `unauthorized` (Reviewer veto on bogus amendments);
+        // marking a superseded item as satisfied/missing/uncertain is invalid and must not inflate summary counts.
+        if let Some(amd_id) = superseded_map.get(re.id.as_str()) {
+            if re.verdict != ExpectedVerdict::Unauthorized {
+                passed = false;
+                unverified_count += 1;
+                let f = ReportFinding {
+                    issue: format!(
+                        "廃止済みExpected項目 '{}' ({amd_id}) に不要な判定 ({:?}) が含まれています",
+                        re.id, re.verdict
+                    ),
+                    basis: "superseded項目は有効なExpected判定対象外（改訂自体を否認する場合のみunauthorized）"
+                        .to_string(),
+                    target: format!("review.expected ({})", re.id),
+                    action: "有効なExpected項目のみをreview.expectedで判定する".to_string(),
+                };
+                delta.unresolved.push(DeltaItem {
+                    id: re.id.clone(),
+                    summary: f.issue.clone(),
+                    files: Vec::new(),
+                    reason: f.basis.clone(),
+                    action: f.action.clone(),
+                });
+                findings.push(f);
+                continue;
+            }
+        } else {
+            for aid in &re.actual_ids {
+                if actual_map.contains_key(aid.as_str()) {
+                    active_linked_actual_ids.insert(aid.as_str());
+                }
             }
         }
 
@@ -298,6 +383,7 @@ pub fn evaluate_review(
                 let mut linked_evidence = Vec::new();
                 for aid in &re.actual_ids {
                     if let Some(ra) = actual_map.get(aid.as_str()) {
+                        unauthorized_expected_actual_ids.insert(ra.id.as_str());
                         for did in &ra.evidence {
                             if !linked_evidence.contains(did) {
                                 linked_evidence.push(did.clone());
@@ -387,7 +473,8 @@ pub fn evaluate_review(
         for did in &ra.evidence {
             if !diff_map.contains_key(did.as_str()) {
                 passed = false;
-                findings.push(ReportFinding {
+                unverified_count += 1;
+                let f = ReportFinding {
                     issue: format!(
                         "Actual '{}' が存在しない差分ID '{}' を参照しています",
                         ra.id, did
@@ -395,16 +482,26 @@ pub fn evaluate_review(
                     basis: "保存済みsnapshotに存在しない差分IDは参照できない".to_string(),
                     target: format!("review.actual ({})", ra.id),
                     action: "保存済みsnapshotの有効な差分IDへ修正する".to_string(),
+                };
+                delta.unresolved.push(DeltaItem {
+                    id: ra.id.clone(),
+                    summary: f.issue.clone(),
+                    files: Vec::new(),
+                    reason: f.basis.clone(),
+                    action: f.action.clone(),
                 });
+                findings.push(f);
             } else {
                 covered_diffs.insert(did.as_str());
             }
         }
 
+        let mut has_active_expected_link = active_linked_actual_ids.contains(ra.id.as_str());
         for eid in &ra.expected_ids {
             if !expected_map.contains_key(eid.as_str()) {
                 passed = false;
-                findings.push(ReportFinding {
+                unverified_count += 1;
+                let f = ReportFinding {
                     issue: format!(
                         "Actual '{}' が存在しないExpected ID '{}' を参照しています",
                         ra.id, eid
@@ -412,7 +509,37 @@ pub fn evaluate_review(
                     basis: "保存済みworkに存在しないExpected IDは参照できない".to_string(),
                     target: format!("review.actual ({})", ra.id),
                     action: "保存済みworkの有効なExpected IDへ修正する".to_string(),
+                };
+                delta.unresolved.push(DeltaItem {
+                    id: ra.id.clone(),
+                    summary: f.issue.clone(),
+                    files: Vec::new(),
+                    reason: f.basis.clone(),
+                    action: f.action.clone(),
                 });
+                findings.push(f);
+            } else if let Some(amd_id) = superseded_map.get(eid.as_str()) {
+                passed = false;
+                unverified_count += 1;
+                let f = ReportFinding {
+                    issue: format!(
+                        "Actual '{}' が廃止済みExpected ID '{}' ({amd_id}) を参照しています",
+                        ra.id, eid
+                    ),
+                    basis: "supersededされたExpected IDは実装根拠として参照できない".to_string(),
+                    target: format!("review.actual ({})", ra.id),
+                    action: "有効なExpected IDへ修正するか、不要な変更を削除する".to_string(),
+                };
+                delta.unresolved.push(DeltaItem {
+                    id: ra.id.clone(),
+                    summary: f.issue.clone(),
+                    files: resolve_diff_files(&ra.evidence, &diff_map),
+                    reason: f.basis.clone(),
+                    action: f.action.clone(),
+                });
+                findings.push(f);
+            } else if active_expected_ids.contains(eid.as_str()) {
+                has_active_expected_link = true;
             }
         }
 
@@ -424,32 +551,57 @@ pub fn evaluate_review(
         };
 
         match ra.verdict {
-            ActualVerdict::Authorized => {}
+            ActualVerdict::Authorized => {
+                if !has_active_expected_link {
+                    passed = false;
+                    unverified_count += 1;
+                    let f = ReportFinding {
+                        issue: format!(
+                            "Authorized判定のActual '{}' が有効なExpectedと紐づいていません",
+                            ra.id
+                        ),
+                        basis: "承認済み変更は有効なExpected項目と対応づく必要がある".to_string(),
+                        target: target_label,
+                        action: "対応するExpected IDを紐づけるか、根拠がなければunauthorizedとする"
+                            .to_string(),
+                    };
+                    delta.unresolved.push(DeltaItem {
+                        id: ra.id.clone(),
+                        summary: f.issue.clone(),
+                        files: resolved_files,
+                        reason: f.basis.clone(),
+                        action: f.action.clone(),
+                    });
+                    findings.push(f);
+                }
+            }
             ActualVerdict::Unauthorized => {
                 passed = false;
-                unauthorized_count += 1;
-                let reason = ra
-                    .basis
-                    .clone()
-                    .unwrap_or_else(|| "指示原本および正式仕様に根拠なし".to_string());
-                let action = "この変更を削除（元に戻す）し、改善案ならProposalへ分離。ユーザー追加指示なら amend で記録する"
-                    .to_string();
-                delta.excess.push(DeltaItem {
-                    id: ra.id.clone(),
-                    summary: ra.description.clone(),
-                    files: resolved_files,
-                    reason: reason.clone(),
-                    action: action.clone(),
-                });
-                findings.push(ReportFinding {
-                    issue: format!(
-                        "未承認の変更が含まれています: {} - {}",
-                        ra.id, ra.description
-                    ),
-                    basis: reason,
-                    target: target_label,
-                    action,
-                });
+                if !unauthorized_expected_actual_ids.contains(ra.id.as_str()) {
+                    unauthorized_count += 1;
+                    let reason = ra
+                        .basis
+                        .clone()
+                        .unwrap_or_else(|| "指示原本および正式仕様に根拠なし".to_string());
+                    let action = "この変更を削除（元に戻す）し、改善案ならProposalへ分離。ユーザー追加指示なら amend で記録する"
+                        .to_string();
+                    delta.excess.push(DeltaItem {
+                        id: ra.id.clone(),
+                        summary: ra.description.clone(),
+                        files: resolved_files,
+                        reason: reason.clone(),
+                        action: action.clone(),
+                    });
+                    findings.push(ReportFinding {
+                        issue: format!(
+                            "未承認の変更が含まれています: {} - {}",
+                            ra.id, ra.description
+                        ),
+                        basis: reason,
+                        target: target_label,
+                        action,
+                    });
+                }
             }
             ActualVerdict::Uncertain => {
                 passed = false;
@@ -521,6 +673,7 @@ pub fn evaluate_review(
     // 6. Include reviewer findings (any finding fails completion per Section 7.4 & 10)
     for (idx, entry) in review.findings.iter().enumerate() {
         passed = false;
+        unverified_count += 1;
         let f = match entry {
             FindingEntry::Structured(sf) => ReportFinding {
                 issue: sf.issue.clone(),
@@ -735,4 +888,33 @@ pub fn evaluate_review(
     };
 
     (report, passed)
+}
+
+pub fn apply_loop_guard(
+    report: &mut ReportData,
+    passed: bool,
+    attempt: u32,
+    prev_delta_keys: &[String],
+) {
+    report.delta.attempt = attempt;
+    if passed {
+        report.delta.repeated_delta = false;
+        report.delta.escalation_notice = None;
+        return;
+    }
+    let current_keys = report.delta.delta_keys();
+    let repeated =
+        !prev_delta_keys.is_empty() && !current_keys.is_empty() && current_keys == prev_delta_keys;
+    report.delta.repeated_delta = repeated;
+    if repeated {
+        report.delta.escalation_notice = Some(format!(
+            "試行 {attempt} 回目で前回と同一の差分が再発しました。自動ループを停止し、以下の Required Delta を人間へ提示して判断（追加修正 / fidel amend / 取り消し）を仰いでください。"
+        ));
+    } else if attempt >= 3 {
+        report.delta.escalation_notice = Some(format!(
+            "自動手戻り上限（試行 {attempt} 回目）に達しました。これ以上ループせず停止し、以下の Required Delta を人間へ提示して判断を仰いでください。"
+        ));
+    } else {
+        report.delta.escalation_notice = None;
+    }
 }

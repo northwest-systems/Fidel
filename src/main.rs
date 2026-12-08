@@ -7,8 +7,8 @@ use model::{
     data_root_dir, generate_work_id, read_json_file, work_file, write_json_file, AmendmentRecord,
     CliError, ExpectedFile, ReviewFile, SpecDocument, WorkBundle, WorkRecord,
 };
-use report::{render_delta_markdown, render_json, render_markdown};
-use review::evaluate_review;
+use report::{render_delta_markdown, render_html, render_json, render_markdown};
+use review::{apply_loop_guard, evaluate_review};
 use snapshot::{
     capture_baseline, collect_live_snapshot, collect_snapshot, normalize_path_str,
     resolve_additional_scope_paths,
@@ -27,7 +27,7 @@ USAGE:
   fidel begin --instruction <FILE> --expected <FILE> [--spec <FILE>]... [--path <PATH>]... [--external-ref <ID>] [--session <ID>] [--artifact <FILE>]...
   fidel amend --work <WORK_ID> --instruction <FILE> [--expected <FILE>] [--supersede <ID>]... [--path <PATH>]... [--spec <FILE>]...
   fidel collect --work <WORK_ID> [--artifact <FILE>]...
-  fidel check --work <WORK_ID> --review <FILE> [--format markdown|json|delta]
+  fidel check --work <WORK_ID> --review <FILE> [--format markdown|json|delta|html]
   fidel path [--work <WORK_ID>]
 
 Run `fidel <SUBCOMMAND> --help` for subcommand details.
@@ -119,14 +119,14 @@ fn usage_check() -> &'static str {
     "FIDEL check - Validate independent Reviewer output against the collected snapshot
 
 USAGE:
-  fidel check --work <WORK_ID> --review <FILE> [--format markdown|json|delta]
+  fidel check --work <WORK_ID> --review <FILE> [--format markdown|json|delta|html]
 
 REQUIRED:
   --work <WORK_ID>      Work ID printed by `fidel begin`
   --review <FILE>       Reviewer JSON file (snapshot, reviewer_session, expected, actual, proposals, findings)
 
 OPTIONS:
-  --format <FMT>        Output format: markdown (default), json, or delta (only missing/excess gaps)
+  --format <FMT>        Output format: markdown (default), json, delta (gaps only), or html (table UI)
   -h, --help            Show this help
 
 BEHAVIOR:
@@ -197,6 +197,11 @@ fn cmd_begin(args: &[String]) -> Result<ExitCode, CliError> {
             "Failed to read instruction file '{instruction_file}': {e}"
         ))
     })?;
+    if instruction.trim().is_empty() {
+        return Err(CliError(format!(
+            "Instruction file '{instruction_file}' is empty"
+        )));
+    }
 
     let expected: ExpectedFile = read_json_file(&PathBuf::from(&expected_file))?;
     expected.validate()?;
@@ -240,6 +245,9 @@ fn cmd_begin(args: &[String]) -> Result<ExitCode, CliError> {
         review: None,
         report: None,
         report_markdown: None,
+        review_attempts: 0,
+        last_checked_snapshot: None,
+        last_delta_keys: Vec::new(),
     };
     write_json_file(&bundle_path, &bundle)?;
 
@@ -401,6 +409,9 @@ fn cmd_amend(args: &[String]) -> Result<ExitCode, CliError> {
     bundle.review = None;
     bundle.report = None;
     bundle.report_markdown = None;
+    bundle.review_attempts = 0;
+    bundle.last_checked_snapshot = None;
+    bundle.last_delta_keys.clear();
     write_json_file(&bundle_path, &bundle)?;
 
     let output = serde_json::json!({
@@ -450,6 +461,9 @@ fn cmd_collect(args: &[String]) -> Result<ExitCode, CliError> {
         "unverified": snapshot.unverified.len()
     });
     bundle.snapshot = Some(snapshot);
+    bundle.review = None;
+    bundle.report = None;
+    bundle.report_markdown = None;
     write_json_file(&bundle_path, &bundle)?;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
@@ -478,9 +492,9 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, CliError> {
         i += 1;
     }
 
-    if format != "markdown" && format != "json" && format != "delta" {
+    if !matches!(format.as_str(), "markdown" | "json" | "delta" | "html") {
         return Err(CliError(format!(
-            "Invalid --format '{format}' (expected 'markdown', 'json', or 'delta')"
+            "Invalid --format '{format}' (expected 'markdown', 'json', 'delta', or 'html')"
         )));
     }
 
@@ -500,13 +514,37 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, CliError> {
 
     let live_snapshot = collect_live_snapshot(&bundle.work, &saved_snapshot)?;
 
-    let (report_data, passed) =
+    let is_new_snapshot_check =
+        bundle.last_checked_snapshot.as_deref() != Some(saved_snapshot.snapshot_hash.as_str());
+    let attempt = if is_new_snapshot_check {
+        bundle.review_attempts.saturating_add(1)
+    } else {
+        bundle.review_attempts.max(1)
+    };
+    let prev_delta_keys = if is_new_snapshot_check {
+        bundle.last_delta_keys.clone()
+    } else {
+        Vec::new()
+    };
+
+    let (mut report_data, passed) =
         evaluate_review(&bundle.work, &saved_snapshot, &live_snapshot, &review);
+    apply_loop_guard(&mut report_data, passed, attempt, &prev_delta_keys);
     let report_md = render_markdown(&report_data);
     let report_delta_md = render_delta_markdown(&report_data);
+    let report_html = render_html(&report_data);
     let report_json = render_json(&report_data)?;
 
     // Persist review and report into the single local data file (outside target repo)
+    if is_new_snapshot_check {
+        bundle.review_attempts = attempt;
+        bundle.last_checked_snapshot = Some(saved_snapshot.snapshot_hash.clone());
+        bundle.last_delta_keys = if passed {
+            Vec::new()
+        } else {
+            report_data.delta.delta_keys()
+        };
+    }
     bundle.review = Some(review);
     bundle.report = Some(report_data);
     bundle.report_markdown = Some(report_md.clone());
@@ -516,6 +554,8 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, CliError> {
         print!("{report_json}");
     } else if format == "delta" {
         print!("{report_delta_md}");
+    } else if format == "html" {
+        print!("{report_html}");
     } else {
         print!("{report_md}");
     }

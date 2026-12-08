@@ -322,6 +322,12 @@ pub struct DeltaItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReportDelta {
     #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub repeated_delta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_notice: Option<String>,
+    #[serde(default)]
     pub missing: Vec<DeltaItem>,
     #[serde(default)]
     pub excess: Vec<DeltaItem>,
@@ -334,6 +340,22 @@ pub struct ReportDelta {
 impl ReportDelta {
     pub fn has_gaps(&self) -> bool {
         !self.missing.is_empty() || !self.excess.is_empty() || !self.unresolved.is_empty()
+    }
+
+    pub fn delta_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for item in &self.missing {
+            keys.push(format!("M:{}", item.id));
+        }
+        for item in &self.excess {
+            keys.push(format!("X:{}:{}", item.id, item.files.join(",")));
+        }
+        for item in &self.unresolved {
+            keys.push(format!("U:{}:{}", item.id, item.summary));
+        }
+        keys.sort();
+        keys.dedup();
+        keys
     }
 }
 
@@ -363,6 +385,12 @@ pub struct WorkBundle {
     pub report: Option<ReportData>,
     #[serde(default)]
     pub report_markdown: Option<String>,
+    #[serde(default)]
+    pub review_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_delta_keys: Vec<String>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

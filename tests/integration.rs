@@ -1511,4 +1511,144 @@ fn test_required_delta_reports_only_missing_excess_and_keep_satisfied() {
     let full_md = String::from_utf8_lossy(&md_out.stdout);
     assert!(full_md.contains("## Required Delta"), "{full_md}");
     assert!(full_md.contains("## Comparison"), "{full_md}");
+
+    // 4. --format html renders standalone comparison table UI
+    let html_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "html",
+    ]);
+    assert_eq!(html_out.status.code(), Some(1));
+    let html = String::from_utf8_lossy(&html_out.stdout);
+    assert!(html.contains("<table>"), "{html}");
+    assert!(html.contains("FIDEL Report"), "{html}");
+    assert!(html.contains("extra.txt"), "{html}");
+}
+
+#[test]
+fn test_loop_guard_superseded_strictness_and_structural_error_delta() {
+    let env = TestEnv::new("loop_and_guards", true);
+
+    // 1. Empty instruction file is rejected at begin
+    let empty_inst = env.write_input("empty.md", "   \n");
+    let exp_path = env.write_input(
+        "exp.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+    let empty_out = env.fidel(&[
+        "begin",
+        "--instruction",
+        empty_inst.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(empty_out.status.code(), Some(2));
+
+    // 2. Repeated identical delta across 2 snapshots triggers mechanical escalation banner
+    let work_id = env.begin_default("app.txtを更新する", default_expected(), Some("session-a"));
+    fs::write(env.repo.join("app.txt"), "line1\nattempt1\n").unwrap();
+    let snap1 = env.collect_json(&work_id, &[]);
+    let rev1 = json!({
+        "snapshot": snap1["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [{"id": "E-001", "verdict": "missing", "actual_ids": [], "reason": "条件未達"}],
+        "actual": [{
+            "id": "A-001",
+            "description": "不十分な更新",
+            "evidence": [snap1["diffs"][0]["id"]],
+            "expected_ids": ["E-001"],
+            "basis": "E-001",
+            "verdict": "authorized"
+        }],
+        "proposals": [],
+        "findings": []
+    });
+    let r1 = env.write_input("r1.json", &serde_json::to_string_pretty(&rev1).unwrap());
+    let out1 = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        r1.to_str().unwrap(),
+        "--format",
+        "delta",
+    ]);
+    assert_eq!(out1.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out1.stdout).contains("停止・人間確認が必要"));
+
+    // Second collect with different file content -> same missing E-001 delta -> escalation notice!
+    fs::write(env.repo.join("app.txt"), "line1\nattempt2\n").unwrap();
+    let snap2 = env.collect_json(&work_id, &[]);
+    let rev2 = json!({
+        "snapshot": snap2["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [{"id": "E-001", "verdict": "missing", "actual_ids": [], "reason": "依然未達"}],
+        "actual": [{
+            "id": "A-001",
+            "description": "依然不十分",
+            "evidence": [snap2["diffs"][0]["id"]],
+            "expected_ids": ["E-001"],
+            "basis": "E-001",
+            "verdict": "authorized"
+        }],
+        "proposals": [],
+        "findings": []
+    });
+    let r2 = env.write_input("r2.json", &serde_json::to_string_pretty(&rev2).unwrap());
+    let out2 = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        r2.to_str().unwrap(),
+        "--format",
+        "delta",
+    ]);
+    assert_eq!(out2.status.code(), Some(1));
+    let delta2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(delta2.contains("停止・人間確認が必要"), "{delta2}");
+    assert!(delta2.contains("同一の差分が再発"), "{delta2}");
+
+    // 3. Structural error (unlinked authorized actual) MUST appear in --format delta (never falsely PASS)
+    let rev_bad = json!({
+        "snapshot": snap2["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [{"id": "E-001", "verdict": "satisfied", "actual_ids": [], "reason": "ok"}],
+        "actual": [{
+            "id": "A-001",
+            "description": "紐づけ無しActual",
+            "evidence": [snap2["diffs"][0]["id"]],
+            "expected_ids": [],
+            "basis": "none",
+            "verdict": "authorized"
+        }],
+        "proposals": [],
+        "findings": []
+    });
+    let rbad = env.write_input(
+        "rbad.json",
+        &serde_json::to_string_pretty(&rev_bad).unwrap(),
+    );
+    let out_bad = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rbad.to_str().unwrap(),
+        "--format",
+        "delta",
+    ]);
+    assert_eq!(out_bad.status.code(), Some(1));
+    let delta_bad = String::from_utf8_lossy(&out_bad.stdout);
+    assert!(!delta_bad.contains("（PASS）"), "{delta_bad}");
+    assert!(
+        delta_bad.contains("有効なExpectedと紐づいていません"),
+        "{delta_bad}"
+    );
 }
