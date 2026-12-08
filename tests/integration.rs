@@ -989,3 +989,666 @@ fn test_works_standalone_without_external_task_tracker() {
     assert_eq!(json_report["summary"]["result"], "PASS");
     assert!(json_report["external_ref"].is_null());
 }
+
+#[test]
+fn test_scoped_paths_isolate_parallel_session_changes_across_begin_collect_and_check() {
+    let env = TestEnv::new("scoped_parallel", true);
+
+    // Another session already has uncommitted and untracked changes outside our scope
+    fs::write(env.repo.join("other.txt"), "parallel session edit\n").unwrap();
+    fs::write(env.repo.join("other_untracked.txt"), "parallel untracked\n").unwrap();
+
+    let inst_path = env.write_input("instruction.md", "app.txtを更新しplanned_new.txtを追加する");
+    let exp_path = env.write_input(
+        "expected.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+
+    let begin_out = env.fidel(&[
+        "begin",
+        "--instruction",
+        inst_path.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--path",
+        "app.txt",
+        "--path",
+        "planned_new.txt",
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(
+        begin_out.status.code(),
+        Some(0),
+        "scoped begin should ignore dirty files outside --path: {}",
+        String::from_utf8_lossy(&begin_out.stderr)
+    );
+    let work_id = String::from_utf8_lossy(&begin_out.stdout)
+        .trim()
+        .to_string();
+
+    // Implementer edits only scoped files while another session keeps mutating & committing elsewhere
+    fs::write(env.repo.join("app.txt"), "line1\nline2-scoped\n").unwrap();
+    fs::write(env.repo.join("planned_new.txt"), "new scoped file\n").unwrap();
+
+    fs::write(env.repo.join("other.txt"), "parallel edit 2\n").unwrap();
+    fs::write(env.repo.join("other_committed.txt"), "parallel commit\n").unwrap();
+    run_git(&env.repo, &["add", "other_committed.txt"]);
+    run_git(&env.repo, &["commit", "-m", "parallel session commit"]);
+
+    let snap = env.collect_json(&work_id, &[]);
+    let diffs = snap["diffs"].as_array().unwrap();
+    let diff_paths: Vec<&str> = diffs.iter().map(|d| d["path"].as_str().unwrap()).collect();
+    assert_eq!(diff_paths, vec!["app.txt", "planned_new.txt"]);
+
+    // Another session mutates out-of-scope files AFTER collect — check must NOT become stale
+    fs::write(env.repo.join("other.txt"), "parallel edit after collect\n").unwrap();
+    fs::write(env.repo.join("other_after.txt"), "after collect\n").unwrap();
+
+    let diff_ids: Vec<&str> = diffs.iter().map(|d| d["id"].as_str().unwrap()).collect();
+    let review = json!({
+        "snapshot": snap["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [
+            {
+                "id": "E-001",
+                "verdict": "satisfied",
+                "actual_ids": ["A-001"],
+                "reason": "スコープ内変更を確認"
+            }
+        ],
+        "actual": [
+            {
+                "id": "A-001",
+                "description": "app.txtとplanned_new.txtを更新",
+                "evidence": diff_ids,
+                "expected_ids": ["E-001"],
+                "basis": "E-001",
+                "verdict": "authorized"
+            }
+        ],
+        "proposals": [],
+        "findings": []
+    });
+    let rev_path = env.write_input(
+        "review.json",
+        &serde_json::to_string_pretty(&review).unwrap(),
+    );
+    let pass_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "out-of-scope edits after collect must not invalidate check: {}",
+        String::from_utf8_lossy(&pass_out.stdout)
+    );
+    let pass_report: Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert_eq!(pass_report["summary"]["result"], "PASS");
+
+    // Mutating an IN-SCOPE file after collect must still fail as stale
+    fs::write(env.repo.join("app.txt"), "line1\nline2-tampered\n").unwrap();
+    let stale_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(stale_out.status.code(), Some(1));
+    let stale_report: Value = serde_json::from_slice(&stale_out.stdout).unwrap();
+    assert_eq!(stale_report["summary"]["result"], "FAIL");
+    assert!(stale_report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["issue"].as_str().unwrap().contains("失効")));
+}
+
+#[test]
+fn test_scoped_begin_rejects_dirty_in_scope_and_outside_repo_paths() {
+    let env = TestEnv::new("scoped_reject", true);
+    fs::write(env.repo.join("app.txt"), "dirty inside scope\n").unwrap();
+
+    let inst_path = env.write_input("instruction.md", "テスト");
+    let exp_path = env.write_input(
+        "expected.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+
+    let dirty_in_scope = env.fidel(&[
+        "begin",
+        "--instruction",
+        inst_path.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--path",
+        "app.txt",
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(dirty_in_scope.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dirty_in_scope.stderr).contains("app.txt"));
+
+    let outside = env.fidel(&[
+        "begin",
+        "--instruction",
+        inst_path.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--path",
+        "../outside.txt",
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(outside.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("outside the git repository"));
+}
+
+#[test]
+fn test_subcommand_help_is_specific_and_path_command_prints_work_file() {
+    let env = TestEnv::new("help_and_path", true);
+
+    for (sub, marker) in [
+        ("begin", "FIDEL begin"),
+        ("collect", "FIDEL collect"),
+        ("check", "FIDEL check"),
+        ("path", "FIDEL path"),
+    ] {
+        let out = env.fidel(&[sub, "--help"]);
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(marker), "{sub} --help output was:\n{text}");
+    }
+
+    let root_out = env.fidel(&["path"]);
+    assert_eq!(root_out.status.code(), Some(0));
+    let expected_dir = env.fidel_data_dir().to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        String::from_utf8_lossy(&root_out.stdout).trim(),
+        expected_dir
+    );
+
+    let work_id = env.begin_default("パス確認", default_expected(), Some("session-a"));
+    let file_out = env.fidel(&["path", "--work", &work_id]);
+    assert_eq!(file_out.status.code(), Some(0));
+    let expected_file = env.work_file(&work_id).to_string_lossy().replace('\\', "/");
+    assert_eq!(
+        String::from_utf8_lossy(&file_out.stdout).trim(),
+        expected_file
+    );
+}
+
+#[test]
+fn test_amend_adds_and_supersedes_requirements_mid_work_without_losing_baseline() {
+    let env = TestEnv::new("amend_mid_work", true);
+    fs::write(env.repo.join("extra.txt"), "extra baseline\n").unwrap();
+    run_git(&env.repo, &["add", "extra.txt"]);
+    run_git(&env.repo, &["commit", "-m", "add extra.txt"]);
+
+    let inst_path = env.write_input("instruction.md", "app.txtを更新する");
+    let exp_path = env.write_input(
+        "expected.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+    let begin_out = env.fidel(&[
+        "begin",
+        "--instruction",
+        inst_path.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--path",
+        "app.txt",
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(begin_out.status.code(), Some(0));
+    let work_id = String::from_utf8_lossy(&begin_out.stdout)
+        .trim()
+        .to_string();
+
+    // Implementer starts editing app.txt (worktree is now dirty!)
+    fs::write(env.repo.join("app.txt"), "line1\nline2-v1\n").unwrap();
+    let _snap1 = env.collect_json(&work_id, &[]);
+
+    // Mid-work, user changes E-001 and adds extra.txt update!
+    let amend_inst = env.write_input(
+        "amend-1.md",
+        "追加指示: app.txtはline2-v2にし、extra.txtも更新してください",
+    );
+    let amend_exp = env.write_input(
+        "amend-1-expected.json",
+        &serde_json::to_string_pretty(&json!({
+            "items": [
+                {
+                    "id": "E-002",
+                    "description": "app.txtをline2-v2へ更新する",
+                    "basis": "amend-1.md",
+                    "verification": "diff確認"
+                },
+                {
+                    "id": "E-003",
+                    "description": "extra.txtを更新する",
+                    "basis": "amend-1.md",
+                    "verification": "diff確認"
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    let amend_out = env.fidel(&[
+        "amend",
+        "--work",
+        &work_id,
+        "--instruction",
+        amend_inst.to_str().unwrap(),
+        "--expected",
+        amend_exp.to_str().unwrap(),
+        "--supersede",
+        "E-001",
+        "--path",
+        "extra.txt",
+    ]);
+    assert_eq!(
+        amend_out.status.code(),
+        Some(0),
+        "amend failed: {}",
+        String::from_utf8_lossy(&amend_out.stderr)
+    );
+    let amend_json: Value = serde_json::from_slice(&amend_out.stdout).unwrap();
+    assert_eq!(amend_json["amendment_id"], "AMD-001");
+    assert_eq!(amend_json["active_expected"], 2);
+
+    // Original instruction and E-001 remain preserved verbatim; old snapshot was invalidated
+    let bundle_after_amend: Value =
+        serde_json::from_str(&fs::read_to_string(env.work_file(&work_id)).unwrap()).unwrap();
+    assert_eq!(
+        bundle_after_amend["work"]["instruction"],
+        "app.txtを更新する"
+    );
+    assert_eq!(
+        bundle_after_amend["work"]["expected"]["items"][0]["id"],
+        "E-001"
+    );
+    assert!(bundle_after_amend["snapshot"].is_null());
+
+    // Implementer completes amended changes
+    fs::write(env.repo.join("app.txt"), "line1\nline2-v2\n").unwrap();
+    fs::write(env.repo.join("extra.txt"), "extra updated\n").unwrap();
+    let snap2 = env.collect_json(&work_id, &[]);
+    let diffs = snap2["diffs"].as_array().unwrap();
+    assert_eq!(diffs.len(), 2);
+
+    let review = json!({
+        "snapshot": snap2["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [
+            {"id": "E-002", "verdict": "satisfied", "actual_ids": ["A-001"], "reason": "amend-1.md確認"},
+            {"id": "E-003", "verdict": "satisfied", "actual_ids": ["A-002"], "reason": "amend-1.md確認"}
+        ],
+        "actual": [
+            {"id": "A-001", "description": "app.txt更新", "evidence": [diffs[0]["id"]], "expected_ids": ["E-002"], "basis": "E-002", "verdict": "authorized"},
+            {"id": "A-002", "description": "extra.txt更新", "evidence": [diffs[1]["id"]], "expected_ids": ["E-003"], "basis": "E-003", "verdict": "authorized"}
+        ],
+        "proposals": [],
+        "findings": []
+    });
+    let rev_path = env.write_input(
+        "review.json",
+        &serde_json::to_string_pretty(&review).unwrap(),
+    );
+    let check_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        check_out.status.code(),
+        Some(0),
+        "amended check failed:\n{}",
+        String::from_utf8_lossy(&check_out.stdout)
+    );
+    let md = String::from_utf8_lossy(&check_out.stdout);
+    assert!(md.contains("## Amendments"), "{md}");
+    assert!(md.contains("### AMD-001"), "{md}");
+    assert!(md.contains("SUPERSEDED (AMD-001)"), "{md}");
+}
+
+#[test]
+fn test_amend_rejects_duplicate_ids_unknown_supersede_and_scope_narrowing() {
+    let env = TestEnv::new("amend_guards", true);
+    let work_id = env.begin_default("初期指示", default_expected(), Some("session-a"));
+    let amend_inst = env.write_input("amend.md", "追加指示");
+
+    // 1. Duplicate ID E-001 must be rejected
+    let dup_exp = env.write_input(
+        "dup.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+    let dup_out = env.fidel(&[
+        "amend",
+        "--work",
+        &work_id,
+        "--instruction",
+        amend_inst.to_str().unwrap(),
+        "--expected",
+        dup_exp.to_str().unwrap(),
+    ]);
+    assert_eq!(dup_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dup_out.stderr).contains("already exists"));
+
+    // 2. Unknown --supersede ID must be rejected
+    let bad_sup = env.fidel(&[
+        "amend",
+        "--work",
+        &work_id,
+        "--instruction",
+        amend_inst.to_str().unwrap(),
+        "--supersede",
+        "E-999",
+    ]);
+    assert_eq!(bad_sup.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_sup.stderr).contains("not an active Expected ID"));
+
+    // 3. Adding --path to a whole-repo work (scope narrowing loophole) must be rejected
+    let narrow = env.fidel(&[
+        "amend",
+        "--work",
+        &work_id,
+        "--instruction",
+        amend_inst.to_str().unwrap(),
+        "--path",
+        "app.txt",
+    ]);
+    assert_eq!(narrow.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&narrow.stderr).contains("narrow verification scope"));
+
+    // 4. `amend --help` shows dedicated help
+    let help = env.fidel(&["amend", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("FIDEL amend"));
+}
+
+#[test]
+fn test_required_delta_reports_only_missing_excess_and_keep_satisfied() {
+    let env = TestEnv::new("required_delta", true);
+    let expected = json!({
+        "items": [
+            {
+                "id": "E-001",
+                "description": "app.txtの2行目を更新する",
+                "basis": "指示原本1",
+                "verification": "app.txtの差分を確認"
+            },
+            {
+                "id": "E-002",
+                "description": "READMEを作成する",
+                "basis": "指示原本2",
+                "verification": "README.mdの存在を確認"
+            }
+        ]
+    });
+    let work_id = env.begin_default(
+        "app.txtを更新しREADMEを作成する",
+        expected,
+        Some("session-a"),
+    );
+
+    // Satisfy E-001, omit E-002 (missing), add unrequested extra.txt (excess)
+    fs::write(env.repo.join("app.txt"), "line1\nline2-ok\n").unwrap();
+    fs::write(env.repo.join("extra.txt"), "unrequested feature\n").unwrap();
+
+    let snap = env.collect_json(&work_id, &[]);
+    let diffs = snap["diffs"].as_array().unwrap();
+    let app_diff = diffs.iter().find(|d| d["path"] == "app.txt").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let extra_diff = diffs.iter().find(|d| d["path"] == "extra.txt").unwrap()["id"]
+        .as_str()
+        .unwrap();
+
+    let review = json!({
+        "snapshot": snap["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [
+            {"id": "E-001", "verdict": "satisfied", "actual_ids": ["A-001"], "reason": "ok"},
+            {"id": "E-002", "verdict": "missing", "actual_ids": [], "reason": "README.mdが未作成"}
+        ],
+        "actual": [
+            {
+                "id": "A-001",
+                "description": "app.txtの2行目を更新",
+                "evidence": [app_diff],
+                "expected_ids": ["E-001"],
+                "basis": "E-001",
+                "verdict": "authorized"
+            },
+            {
+                "id": "A-002",
+                "description": "未承認のextra.txtを追加",
+                "evidence": [extra_diff],
+                "expected_ids": [],
+                "basis": null,
+                "verdict": "unauthorized"
+            }
+        ],
+        "proposals": [],
+        "findings": []
+    });
+    let rev_path = env.write_input(
+        "review-delta.json",
+        &serde_json::to_string_pretty(&review).unwrap(),
+    );
+
+    // 1. --format delta prints ONLY missing / excess / keep_satisfied (no Comparison table)
+    let delta_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "delta",
+    ]);
+    assert_eq!(delta_out.status.code(), Some(1));
+    let delta_md = String::from_utf8_lossy(&delta_out.stdout);
+    assert!(delta_md.contains("# FIDEL Delta (FAIL / attempt 1)"), "{delta_md}");
+    assert!(delta_md.contains("### 不足（追加が必要）"), "{delta_md}");
+    assert!(delta_md.contains("`E-002`: READMEを作成する"), "{delta_md}");
+    assert!(
+        delta_md.contains("### 過剰（削除・Proposal分離・または amend が必要）"),
+        "{delta_md}"
+    );
+    assert!(
+        delta_md.contains(&format!("extra.txt ({extra_diff})")),
+        "{delta_md}"
+    );
+    assert!(delta_md.contains("### 充足済み（変更不要）"), "{delta_md}");
+    assert!(delta_md.contains("- E-001"), "{delta_md}");
+    assert!(!delta_md.contains("## Comparison"), "{delta_md}");
+
+    // 2. --format json includes structured delta object
+    let json_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(json_out.status.code(), Some(1));
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["delta"]["missing"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["delta"]["missing"][0]["id"], "E-002");
+    assert_eq!(parsed["delta"]["excess"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["delta"]["excess"][0]["id"], "A-002");
+    assert_eq!(
+        parsed["delta"]["excess"][0]["files"][0],
+        format!("extra.txt ({extra_diff})")
+    );
+    assert_eq!(parsed["delta"]["keep_satisfied"], json!(["E-001"]));
+
+    // 3. Full markdown report also leads with ## Required Delta on FAIL
+    let md_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+    ]);
+    assert_eq!(md_out.status.code(), Some(1));
+    let full_md = String::from_utf8_lossy(&md_out.stdout);
+    assert!(full_md.contains("## Required Delta"), "{full_md}");
+    assert!(full_md.contains("## Comparison"), "{full_md}");
+
+    // 4. --format html renders standalone comparison table UI
+    let html_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "html",
+    ]);
+    assert_eq!(html_out.status.code(), Some(1));
+    let html = String::from_utf8_lossy(&html_out.stdout);
+    assert!(html.contains("<table>"), "{html}");
+    assert!(html.contains("FIDEL Report"), "{html}");
+    assert!(html.contains("extra.txt"), "{html}");
+}
+
+#[test]
+fn test_loop_guard_superseded_strictness_and_structural_error_delta() {
+    let env = TestEnv::new("loop_and_guards", true);
+
+    // 1. Empty instruction file is rejected at begin
+    let empty_inst = env.write_input("empty.md", "   \n");
+    let exp_path = env.write_input(
+        "exp.json",
+        &serde_json::to_string_pretty(&default_expected()).unwrap(),
+    );
+    let empty_out = env.fidel(&[
+        "begin",
+        "--instruction",
+        empty_inst.to_str().unwrap(),
+        "--expected",
+        exp_path.to_str().unwrap(),
+        "--session",
+        "session-a",
+    ]);
+    assert_eq!(empty_out.status.code(), Some(2));
+
+    // 2. Repeated identical delta across 2 snapshots triggers mechanical escalation banner
+    let work_id = env.begin_default("app.txtを更新する", default_expected(), Some("session-a"));
+    fs::write(env.repo.join("app.txt"), "line1\nattempt1\n").unwrap();
+    let snap1 = env.collect_json(&work_id, &[]);
+    let rev1 = json!({
+        "snapshot": snap1["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [{"id": "E-001", "verdict": "missing", "actual_ids": [], "reason": "条件未達"}],
+        "actual": [{
+            "id": "A-001",
+            "description": "不十分な更新",
+            "evidence": [snap1["diffs"][0]["id"]],
+            "expected_ids": ["E-001"],
+            "basis": "E-001",
+            "verdict": "authorized"
+        }],
+        "proposals": [],
+        "findings": []
+    });
+    let r1 = env.write_input("r1.json", &serde_json::to_string_pretty(&rev1).unwrap());
+    let out1 = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        r1.to_str().unwrap(),
+        "--format",
+        "delta",
+    ]);
+    assert_eq!(out1.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out1.stdout).contains("停止・人間確認が必要"));
+
+    // Second collect with different file content -> same missing E-001 delta -> escalation notice!
+    fs::write(env.repo.join("app.txt"), "line1\nattempt2\n").unwrap();
+    let snap2 = env.collect_json(&work_id, &[]);
+    let rev2 = json!({
+        "snapshot": snap2["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [{"id": "E-001", "verdict": "missing", "actual_ids": [], "reason": "依然未達"}],
+        "actual": [{
+            "id": "A-001",
+            "description": "依然不十分",
+            "evidence": [snap2["diffs"][0]["id"]],
+            "expected_ids": ["E-001"],
+            "basis": "E-001",
+            "verdict": "authorized"
+        }],
+        "proposals": [],
+        "findings": []
+    });
+    let r2 = env.write_input("r2.json", &serde_json::to_string_pretty(&rev2).unwrap());
+    let out2 = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        r2.to_str().unwrap(),
+        "--format",
+        "delta",
+    ]);
+    assert_eq!(out2.status.code(), Some(1));
+    let delta2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(delta2.contains("停止・人間確認が必要"), "{delta2}");
+    assert!(delta2.contains("同一の差分が再発"), "{delta2}");
+
+    // 3. Structural error (unlinked authorized actual) MUST appear in --format delta (never falsely PASS)
+    let rev_bad = json!({
+        "snapshot": snap2["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [{"id": "E-001", "verdict": "satisfied", "actual_ids": [], "reason": "ok"}],
+        "actual": [{
+            "id": "A-001",
+            "description": "紐づけ無しActual",
+            "evidence": [snap2["diffs"][0]["id"]],
+            "expected_ids": [],
+            "basis": "none",
+            "verdict": "authorized"
+        }],
+        "proposals": [],
+        "findings": []
+    });
+    let rbad = env.write_input(
+        "rbad.json",
+        &serde_json::to_string_pretty(&rev_bad).unwrap(),
+    );
+    let out_bad = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rbad.to_str().unwrap(),
+        "--format",
+        "delta",
+    ]);
+    assert_eq!(out_bad.status.code(), Some(1));
+    let delta_bad = String::from_utf8_lossy(&out_bad.stdout);
+    assert!(!delta_bad.contains("（PASS）"), "{delta_bad}");
+    assert!(
+        delta_bad.contains("有効なExpectedと紐づいていません"),
+        "{delta_bad}"
+    );
+}

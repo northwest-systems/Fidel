@@ -104,6 +104,22 @@ pub struct BaselineState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmendmentRecord {
+    pub id: String,
+    pub instruction_path: String,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_expected: Vec<ExpectedItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superseded_expected_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_scope_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_specs: Vec<SpecDocument>,
+    pub created_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkRecord {
     pub work_id: String,
     pub external_ref: Option<String>,
@@ -114,6 +130,38 @@ pub struct WorkRecord {
     pub implementer_session: Option<String>,
     pub baseline: BaselineState,
     pub target_artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scope_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amendments: Vec<AmendmentRecord>,
+}
+
+impl WorkRecord {
+    pub fn all_expected_items(&self) -> Vec<&ExpectedItem> {
+        let mut items: Vec<&ExpectedItem> = self.expected.items.iter().collect();
+        for amend in &self.amendments {
+            items.extend(amend.added_expected.iter());
+        }
+        items
+    }
+
+    pub fn superseded_map(&self) -> std::collections::BTreeMap<&str, &str> {
+        let mut map = std::collections::BTreeMap::new();
+        for amend in &self.amendments {
+            for id in &amend.superseded_expected_ids {
+                map.insert(id.as_str(), amend.id.as_str());
+            }
+        }
+        map
+    }
+
+    pub fn active_expected_items(&self) -> Vec<&ExpectedItem> {
+        let superseded = self.superseded_map();
+        self.all_expected_items()
+            .into_iter()
+            .filter(|item| !superseded.contains_key(item.id.as_str()))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,14 +307,70 @@ pub struct ReportSummary {
     pub result: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeltaItem {
+    pub id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReportDelta {
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub repeated_delta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_notice: Option<String>,
+    #[serde(default)]
+    pub missing: Vec<DeltaItem>,
+    #[serde(default)]
+    pub excess: Vec<DeltaItem>,
+    #[serde(default)]
+    pub unresolved: Vec<DeltaItem>,
+    #[serde(default)]
+    pub keep_satisfied: Vec<String>,
+}
+
+impl ReportDelta {
+    pub fn has_gaps(&self) -> bool {
+        !self.missing.is_empty() || !self.excess.is_empty() || !self.unresolved.is_empty()
+    }
+
+    pub fn delta_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for item in &self.missing {
+            keys.push(format!("M:{}", item.id));
+        }
+        for item in &self.excess {
+            keys.push(format!("X:{}:{}", item.id, item.files.join(",")));
+        }
+        for item in &self.unresolved {
+            keys.push(format!("U:{}:{}", item.id, item.summary));
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportData {
     pub work_id: String,
     pub external_ref: Option<String>,
     pub instruction: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amendments: Vec<AmendmentRecord>,
     pub specs: Vec<String>,
     pub comparison: Vec<ComparisonRow>,
     pub findings: Vec<ReportFinding>,
+    #[serde(default)]
+    pub delta: ReportDelta,
     pub summary: ReportSummary,
 }
 
@@ -281,6 +385,12 @@ pub struct WorkBundle {
     pub report: Option<ReportData>,
     #[serde(default)]
     pub report_markdown: Option<String>,
+    #[serde(default)]
+    pub review_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_delta_keys: Vec<String>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
