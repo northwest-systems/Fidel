@@ -1462,7 +1462,7 @@ fn test_required_delta_reports_only_missing_excess_and_keep_satisfied() {
     ]);
     assert_eq!(delta_out.status.code(), Some(1));
     let delta_md = String::from_utf8_lossy(&delta_out.stdout);
-    assert!(delta_md.contains("# FIDEL Delta (FAIL)"), "{delta_md}");
+    assert!(delta_md.contains("# FIDEL Delta (FAIL / attempt 1)"), "{delta_md}");
     assert!(delta_md.contains("### 不足（追加が必要）"), "{delta_md}");
     assert!(delta_md.contains("`E-002`: READMEを作成する"), "{delta_md}");
     assert!(
