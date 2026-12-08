@@ -53,7 +53,7 @@ OPTIONS:
                         When set, begin/collect/check only inspect changes under these paths,
                         allowing parallel sessions to edit other paths in the same worktree.
                         When omitted, the entire Git worktree must be clean and is verified.
-  --external-ref <ID>   External Ticket / Issue ID (e.g. tkt-...)
+  --external-ref <ID>   External Ticket / Issue ID (e.g. TICKET-123)
   --session <ID>        Implementer session identifier (must differ from reviewer_session)
   --artifact <FILE>     Non-Git text deliverable to baseline and track (repeatable)
   -h, --help            Show this help
