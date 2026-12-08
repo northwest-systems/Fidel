@@ -1378,3 +1378,137 @@ fn test_amend_rejects_duplicate_ids_unknown_supersede_and_scope_narrowing() {
     assert_eq!(help.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&help.stdout).contains("FIDEL amend"));
 }
+
+#[test]
+fn test_required_delta_reports_only_missing_excess_and_keep_satisfied() {
+    let env = TestEnv::new("required_delta", true);
+    let expected = json!({
+        "items": [
+            {
+                "id": "E-001",
+                "description": "app.txtの2行目を更新する",
+                "basis": "指示原本1",
+                "verification": "app.txtの差分を確認"
+            },
+            {
+                "id": "E-002",
+                "description": "READMEを作成する",
+                "basis": "指示原本2",
+                "verification": "README.mdの存在を確認"
+            }
+        ]
+    });
+    let work_id = env.begin_default(
+        "app.txtを更新しREADMEを作成する",
+        expected,
+        Some("session-a"),
+    );
+
+    // Satisfy E-001, omit E-002 (missing), add unrequested extra.txt (excess)
+    fs::write(env.repo.join("app.txt"), "line1\nline2-ok\n").unwrap();
+    fs::write(env.repo.join("extra.txt"), "unrequested feature\n").unwrap();
+
+    let snap = env.collect_json(&work_id, &[]);
+    let diffs = snap["diffs"].as_array().unwrap();
+    let app_diff = diffs.iter().find(|d| d["path"] == "app.txt").unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let extra_diff = diffs.iter().find(|d| d["path"] == "extra.txt").unwrap()["id"]
+        .as_str()
+        .unwrap();
+
+    let review = json!({
+        "snapshot": snap["snapshot_hash"],
+        "reviewer_session": "session-b",
+        "expected": [
+            {"id": "E-001", "verdict": "satisfied", "actual_ids": ["A-001"], "reason": "ok"},
+            {"id": "E-002", "verdict": "missing", "actual_ids": [], "reason": "README.mdが未作成"}
+        ],
+        "actual": [
+            {
+                "id": "A-001",
+                "description": "app.txtの2行目を更新",
+                "evidence": [app_diff],
+                "expected_ids": ["E-001"],
+                "basis": "E-001",
+                "verdict": "authorized"
+            },
+            {
+                "id": "A-002",
+                "description": "未承認のextra.txtを追加",
+                "evidence": [extra_diff],
+                "expected_ids": [],
+                "basis": null,
+                "verdict": "unauthorized"
+            }
+        ],
+        "proposals": [],
+        "findings": []
+    });
+    let rev_path = env.write_input(
+        "review-delta.json",
+        &serde_json::to_string_pretty(&review).unwrap(),
+    );
+
+    // 1. --format delta prints ONLY missing / excess / keep_satisfied (no Comparison table)
+    let delta_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "delta",
+    ]);
+    assert_eq!(delta_out.status.code(), Some(1));
+    let delta_md = String::from_utf8_lossy(&delta_out.stdout);
+    assert!(delta_md.contains("# FIDEL Delta (FAIL)"), "{delta_md}");
+    assert!(delta_md.contains("### 不足（追加が必要）"), "{delta_md}");
+    assert!(delta_md.contains("`E-002`: READMEを作成する"), "{delta_md}");
+    assert!(
+        delta_md.contains("### 過剰（削除・Proposal分離・または amend が必要）"),
+        "{delta_md}"
+    );
+    assert!(
+        delta_md.contains(&format!("extra.txt ({extra_diff})")),
+        "{delta_md}"
+    );
+    assert!(delta_md.contains("### 充足済み（変更不要）"), "{delta_md}");
+    assert!(delta_md.contains("- E-001"), "{delta_md}");
+    assert!(!delta_md.contains("## Comparison"), "{delta_md}");
+
+    // 2. --format json includes structured delta object
+    let json_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(json_out.status.code(), Some(1));
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["delta"]["missing"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["delta"]["missing"][0]["id"], "E-002");
+    assert_eq!(parsed["delta"]["excess"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["delta"]["excess"][0]["id"], "A-002");
+    assert_eq!(
+        parsed["delta"]["excess"][0]["files"][0],
+        format!("extra.txt ({extra_diff})")
+    );
+    assert_eq!(parsed["delta"]["keep_satisfied"], json!(["E-001"]));
+
+    // 3. Full markdown report also leads with ## Required Delta on FAIL
+    let md_out = env.fidel(&[
+        "check",
+        "--work",
+        &work_id,
+        "--review",
+        rev_path.to_str().unwrap(),
+    ]);
+    assert_eq!(md_out.status.code(), Some(1));
+    let full_md = String::from_utf8_lossy(&md_out.stdout);
+    assert!(full_md.contains("## Required Delta"), "{full_md}");
+    assert!(full_md.contains("## Comparison"), "{full_md}");
+}

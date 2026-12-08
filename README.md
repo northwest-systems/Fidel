@@ -51,9 +51,11 @@ fidel collect --work "$WORK_ID" --artifact /tmp/fidel-work/pr-body.md
 
 # 3. 別セッションの独立 Reviewer が review.json を作成し検証する（終了コード 0=PASS, 1=FAIL, 2=エラー）
 fidel check --work "$WORK_ID" --review /tmp/fidel-work/review.json
+# 不足・過剰の必要な差分だけを出力する場合:
+fidel check --work "$WORK_ID" --review /tmp/fidel-work/review.json --format delta
 ```
 
-検証データ（`work`・`snapshot`・`review`・`report`・`report_markdown`）はすべて対象リポジトリ外の OS 標準データ領域（`fidel path --work <WORK_ID>` で実パス確認可能）の 1 ファイルへまとめて保存されます。JSON 形式で標準出力する場合は `--format json` を指定します。各サブコマンドの詳細は `fidel <begin|amend|collect|check|path> --help` で確認できます。
+検証データ（`work`・`snapshot`・`review`・`report`・`report_markdown`）はすべて対象リポジトリ外の OS 標準データ領域（`fidel path --work <WORK_ID>` で実パス確認可能）の 1 ファイルへまとめて保存されます。出力形式は `--format markdown`（既定、FAIL 時は先頭に `## Required Delta` を表示）・`--format delta`（不足・過剰・充足済みのみ）・`--format json` を選べます。各サブコマンドの詳細は `fidel <begin|amend|collect|check|path> --help` で確認できます。
 
 ## フォルダ構造
 

@@ -7,7 +7,7 @@ use model::{
     data_root_dir, generate_work_id, read_json_file, work_file, write_json_file, AmendmentRecord,
     CliError, ExpectedFile, ReviewFile, SpecDocument, WorkBundle, WorkRecord,
 };
-use report::{render_json, render_markdown};
+use report::{render_delta_markdown, render_json, render_markdown};
 use review::evaluate_review;
 use snapshot::{
     capture_baseline, collect_live_snapshot, collect_snapshot, normalize_path_str,
@@ -27,7 +27,7 @@ USAGE:
   fidel begin --instruction <FILE> --expected <FILE> [--spec <FILE>]... [--path <PATH>]... [--external-ref <ID>] [--session <ID>] [--artifact <FILE>]...
   fidel amend --work <WORK_ID> --instruction <FILE> [--expected <FILE>] [--supersede <ID>]... [--path <PATH>]... [--spec <FILE>]...
   fidel collect --work <WORK_ID> [--artifact <FILE>]...
-  fidel check --work <WORK_ID> --review <FILE> [--format markdown|json]
+  fidel check --work <WORK_ID> --review <FILE> [--format markdown|json|delta]
   fidel path [--work <WORK_ID>]
 
 Run `fidel <SUBCOMMAND> --help` for subcommand details.
@@ -119,14 +119,14 @@ fn usage_check() -> &'static str {
     "FIDEL check - Validate independent Reviewer output against the collected snapshot
 
 USAGE:
-  fidel check --work <WORK_ID> --review <FILE> [--format markdown|json]
+  fidel check --work <WORK_ID> --review <FILE> [--format markdown|json|delta]
 
 REQUIRED:
   --work <WORK_ID>      Work ID printed by `fidel begin`
   --review <FILE>       Reviewer JSON file (snapshot, reviewer_session, expected, actual, proposals, findings)
 
 OPTIONS:
-  --format <FMT>        Output format: markdown (default) or json
+  --format <FMT>        Output format: markdown (default), json, or delta (only missing/excess gaps)
   -h, --help            Show this help
 
 BEHAVIOR:
@@ -478,9 +478,9 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, CliError> {
         i += 1;
     }
 
-    if format != "markdown" && format != "json" {
+    if format != "markdown" && format != "json" && format != "delta" {
         return Err(CliError(format!(
-            "Invalid --format '{format}' (expected 'markdown' or 'json')"
+            "Invalid --format '{format}' (expected 'markdown', 'json', or 'delta')"
         )));
     }
 
@@ -503,6 +503,7 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, CliError> {
     let (report_data, passed) =
         evaluate_review(&bundle.work, &saved_snapshot, &live_snapshot, &review);
     let report_md = render_markdown(&report_data);
+    let report_delta_md = render_delta_markdown(&report_data);
     let report_json = render_json(&report_data)?;
 
     // Persist review and report into the single local data file (outside target repo)
@@ -513,6 +514,8 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, CliError> {
 
     if format == "json" {
         print!("{report_json}");
+    } else if format == "delta" {
+        print!("{report_delta_md}");
     } else {
         print!("{report_md}");
     }

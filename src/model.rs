@@ -307,6 +307,36 @@ pub struct ReportSummary {
     pub result: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeltaItem {
+    pub id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReportDelta {
+    #[serde(default)]
+    pub missing: Vec<DeltaItem>,
+    #[serde(default)]
+    pub excess: Vec<DeltaItem>,
+    #[serde(default)]
+    pub unresolved: Vec<DeltaItem>,
+    #[serde(default)]
+    pub keep_satisfied: Vec<String>,
+}
+
+impl ReportDelta {
+    pub fn has_gaps(&self) -> bool {
+        !self.missing.is_empty() || !self.excess.is_empty() || !self.unresolved.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportData {
     pub work_id: String,
@@ -317,6 +347,8 @@ pub struct ReportData {
     pub specs: Vec<String>,
     pub comparison: Vec<ComparisonRow>,
     pub findings: Vec<ReportFinding>,
+    #[serde(default)]
+    pub delta: ReportDelta,
     pub summary: ReportSummary,
 }
 
