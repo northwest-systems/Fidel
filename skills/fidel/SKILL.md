@@ -41,19 +41,18 @@ description: Verify fidelity between user instructions and actual deliverables b
    WORK_FILE=$(fidel path --work "$WORK_ID")
    # 途中変更時: fidel amend --work "$WORK_ID" --instruction /tmp/f/amd.md --expected /tmp/f/amd-exp.json --supersede E-001
    ```
-3. 指示範囲のみ実装（改善案は未実装 Proposal として記録）→ `fidel collect --work "$WORK_ID"`（テキスト成果物は `--artifact <FILE>`）。
-4. 独立 Reviewer セッション（可能なら読み取り専用）を起動し、**`$WORK_FILE`・未実装 Proposal・`review.json` 出力先パスのみ**を渡す（Implementer 会話履歴・推論過程・自己評価は渡さない）。完了通知を待つ。
-5. FAIL 時はコアルール 6 に従い不足・過剰のみ修正して `collect`→再レビュー。PASS（終了コード `0`）後に Reviewer セッションと一時入力ファイルを後片付けして完了。表 UI が必要な場合は `--format html` で出力可。
+3. 指示範囲のみ実装（改善案は未実装 Proposal として記録）→ `fidel collect --work "$WORK_ID" --test-note "<実行済みテスト要約>"`（テキスト成果物は `--artifact <FILE>`）。
+4. 独立 Reviewer セッション（可能なら読み取り専用）を起動し、**`$WORK_ID`（または `$WORK_FILE`）・未実装 Proposal・`review.json` 出力先パスのみ**を渡す（Implementer 会話履歴・推論過程・自己評価は渡さない）。完了通知を待つ。
+5. FAIL 時はコアルール 6 に従い不足・過剰のみ修正して `collect`→再レビュー（`--since-last` 利用を案内）。PASS（終了コード `0`）後に Reviewer セッションと一時入力ファイルを後片付けして完了。表 UI が必要な場合は `--format html` で出力可。
 
-## Role 2: Reviewer（読み取り専用・成果物編集禁止）
+## Role 2: Reviewer（読み取り専用・成果物編集禁止・低トークン原則）
 
-1. 別セッションで自身の `reviewer_session` を確定し、`<WORK_ID>.json`（`work.instruction`/`expected`/`amendments[]`/`specs`/`scope_paths` と `snapshot`）を読む。
-2. 4 方向で忠実性のみ検査（必要なら既存コード・仕様を追加読込可）:
-   - 指示原本・`amendments[]` → Expected（漏れ・根拠のない改訂は `unauthorized`）
-   - Expected → Actual（未達は `missing`）
-   - Actual → 指示原本（根拠のない仕様・機能・制約・無関係混入は `unauthorized`。不可欠な周辺追従は許可）
-   - Proposal → Actual（無断実装は `unauthorized`）
-3. `snapshot.diffs` の全 ID を `actual[].evidence` で網羅し、`review.json` をリポジトリ外へ出力:
+1. 別セッションで自身の `reviewer_session` を確定し、`fidel show --work <WORK_ID> --compact`（同一 Reviewer 継続の再レビュー時のみ `--since-last`）を 1 回実行して指示・Expected・差分・`test_notes` を取得する（巨大な `<WORK_ID>.json` を直接丸読みしない）。
+2. **原則 `fidel show` の差分のみで 4 方向の忠実性を検査する**（検出力を維持しつつコンテキスト浪費を防止）:
+   - **追加読込は最小限**: diff 内の未定義参照・型不整合・既存規約との整合に具体的疑義がある箇所のみ、対象箇所の前後 ±30 行またはキーワード検索に限定して確認する（ファイル丸読み禁止）。
+   - **テスト再実行は原則禁止**: `test_notes` とテスト差分を確認するのみ（未記録・明確な不審時のみ最小範囲で確認）。
+   - 検査 4 方向: 指示原本・`amendments[]` → Expected（漏れ・根拠無し改訂は `unauthorized`）／Expected → Actual（未達は `missing`）／Actual → 指示原本（根拠無し・無関係混入は `unauthorized`、不可欠な周辺追従は許可）／Proposal → Actual（無断実装は `unauthorized`）。
+3. `snapshot.diffs` の全 ID を `actual[].evidence` で網羅し、`review.json` をリポジトリ外へ出力（充足項目の `reason` は 1 文以内で簡潔にし、ブロッカーのみ具体的に記述。初回 2〜4 ターン・再レビュー 1〜2 ターンを目安に完結させる）:
    ```json
    {
      "snapshot": "sha256:...",

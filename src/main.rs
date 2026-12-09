@@ -26,7 +26,8 @@ fn usage() -> &'static str {
 USAGE:
   fidel begin --instruction <FILE> --expected <FILE> [--spec <FILE>]... [--path <PATH>]... [--external-ref <ID>] [--session <ID>] [--artifact <FILE>]...
   fidel amend --work <WORK_ID> --instruction <FILE> [--expected <FILE>] [--supersede <ID>]... [--path <PATH>]... [--spec <FILE>]...
-  fidel collect --work <WORK_ID> [--artifact <FILE>]...
+  fidel collect --work <WORK_ID> [--artifact <FILE>]... [--test-note <TEXT>]...
+  fidel show --work <WORK_ID> [--compact] [--since-last] [--diff <D-ID>]...
   fidel check --work <WORK_ID> --review <FILE> [--format markdown|json|delta|html]
   fidel path [--work <WORK_ID>]
 
@@ -100,19 +101,38 @@ fn usage_collect() -> &'static str {
     "FIDEL collect - Capture actual Git diffs and text artifacts into a verifiable snapshot
 
 USAGE:
-  fidel collect --work <WORK_ID> [--artifact <FILE>]...
+  fidel collect --work <WORK_ID> [--artifact <FILE>]... [--test-note <TEXT>]...
 
 REQUIRED:
   --work <WORK_ID>      Work ID printed by `fidel begin`
 
 OPTIONS:
   --artifact <FILE>     Additional text artifact to include (e.g. PR body; repeatable)
+  --test-note <TEXT>    Summary of already-executed verification/tests (repeatable)
   -h, --help            Show this help
 
 BEHAVIOR:
   - Captures committed, staged, unstaged, and untracked Git changes from the baseline commit
     (limited to --path scope if specified at `fidel begin`).
+  - Records prior snapshot file hashes so `fidel show --since-last` can emit delta-only diffs.
   - Updates the bundle file and prints summary JSON including `snapshot` hash and `work_file` path."
+}
+
+fn usage_show() -> &'static str {
+    "FIDEL show - Render a compact, token-efficient review view of a work bundle
+
+USAGE:
+  fidel show --work <WORK_ID> [--compact] [--since-last] [--diff <D-ID>]...
+
+REQUIRED:
+  --work <WORK_ID>      Work ID printed by `fidel begin`
+
+OPTIONS:
+  --compact             Render unescaped compact Markdown/text (default)
+  --since-last          Show full diffs only for files changed since the previous `fidel collect`;
+                        unchanged files are listed as one-line summaries
+  --diff <D-ID>         Restrict diff output to specific diff ID(s) (repeatable)
+  -h, --help            Show this help"
 }
 
 fn usage_check() -> &'static str {
@@ -242,6 +262,8 @@ fn cmd_begin(args: &[String]) -> Result<ExitCode, CliError> {
     let bundle = WorkBundle {
         work: record,
         snapshot: None,
+        previous_snapshot_hashes: std::collections::BTreeMap::new(),
+        test_notes: Vec::new(),
         review: None,
         report: None,
         report_markdown: None,
@@ -406,6 +428,8 @@ fn cmd_amend(args: &[String]) -> Result<ExitCode, CliError> {
 
     // Invalidate any prior snapshot/review so updated scope/requirements must be re-collected and re-reviewed.
     bundle.snapshot = None;
+    bundle.previous_snapshot_hashes.clear();
+    bundle.test_notes.clear();
     bundle.review = None;
     bundle.report = None;
     bundle.report_markdown = None;
@@ -429,12 +453,14 @@ fn cmd_amend(args: &[String]) -> Result<ExitCode, CliError> {
 fn cmd_collect(args: &[String]) -> Result<ExitCode, CliError> {
     let mut work_id: Option<String> = None;
     let mut artifact_paths: Vec<String> = Vec::new();
+    let mut test_notes: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--work" => work_id = Some(next_value(args, &mut i, "--work")?),
             "--artifact" => artifact_paths.push(next_value(args, &mut i, "--artifact")?),
+            "--test-note" => test_notes.push(next_value(args, &mut i, "--test-note")?),
             "-h" | "--help" => {
                 println!("{}", usage_collect());
                 return Ok(ExitCode::SUCCESS);
@@ -460,6 +486,16 @@ fn cmd_collect(args: &[String]) -> Result<ExitCode, CliError> {
         "artifacts": snapshot.artifacts.len(),
         "unverified": snapshot.unverified.len()
     });
+    if let Some(prev) = &bundle.snapshot {
+        bundle.previous_snapshot_hashes = prev
+            .diffs
+            .iter()
+            .map(|d| (d.path.clone(), d.content_sha256.clone()))
+            .collect();
+    }
+    if !test_notes.is_empty() {
+        bundle.test_notes = test_notes;
+    }
     bundle.snapshot = Some(snapshot);
     bundle.review = None;
     bundle.report = None;
@@ -467,6 +503,162 @@ fn cmd_collect(args: &[String]) -> Result<ExitCode, CliError> {
     write_json_file(&bundle_path, &bundle)?;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_show(args: &[String]) -> Result<ExitCode, CliError> {
+    let mut work_id: Option<String> = None;
+    let mut since_last = false;
+    let mut filter_diffs: BTreeSet<String> = BTreeSet::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--work" => work_id = Some(next_value(args, &mut i, "--work")?),
+            "--compact" => {}
+            "--since-last" => since_last = true,
+            "--diff" => {
+                filter_diffs.insert(next_value(args, &mut i, "--diff")?);
+            }
+            "-h" | "--help" => {
+                println!("{}", usage_show());
+                return Ok(ExitCode::SUCCESS);
+            }
+            other => {
+                return Err(CliError(format!("Unknown argument for show: {other}")));
+            }
+        }
+        i += 1;
+    }
+
+    let work_id = work_id.ok_or_else(|| CliError("Missing required --work <WORK_ID>".into()))?;
+    let bundle_path = work_file(&work_id)?;
+    let bundle: WorkBundle = read_json_file(&bundle_path)?;
+
+    let mut out = String::new();
+    out.push_str(&format!("work_id: {}\n", bundle.work.work_id));
+    if let Some(snap) = &bundle.snapshot {
+        out.push_str(&format!("snapshot: {}\n", snap.snapshot_hash));
+    } else {
+        out.push_str("snapshot: (not collected)\n");
+    }
+    if let Some(sess) = &bundle.work.implementer_session {
+        out.push_str(&format!("implementer_session: {sess}\n"));
+    }
+    if let Some(ext) = &bundle.work.external_ref {
+        out.push_str(&format!("external_ref: {ext}\n"));
+    }
+    if !bundle.work.scope_paths.is_empty() {
+        out.push_str(&format!(
+            "scope_paths: {}\n",
+            bundle.work.scope_paths.join(", ")
+        ));
+    }
+    if !bundle.test_notes.is_empty() {
+        out.push_str("test_notes:\n");
+        for note in &bundle.test_notes {
+            out.push_str(&format!("- {note}\n"));
+        }
+    }
+
+    out.push_str("\n## Instruction\n");
+    out.push_str(bundle.work.instruction.trim_end());
+    out.push('\n');
+
+    if !bundle.work.amendments.is_empty() {
+        out.push_str("\n## Amendments\n");
+        for amend in &bundle.work.amendments {
+            out.push_str(&format!("### {}\n{}\n", amend.id, amend.instruction.trim_end()));
+            if !amend.superseded_expected_ids.is_empty() {
+                out.push_str(&format!(
+                    "superseded: {}\n",
+                    amend.superseded_expected_ids.join(", ")
+                ));
+            }
+        }
+    }
+
+    if !bundle.work.specs.is_empty() {
+        out.push_str("\n## Specs\n");
+        for spec in &bundle.work.specs {
+            out.push_str(&format!("### {}\n{}\n", spec.path, spec.content.trim_end()));
+        }
+    }
+
+    out.push_str("\n## Expected\n");
+    for item in bundle.work.active_expected_items() {
+        out.push_str(&format!(
+            "- {}: {} [basis: {}] [verify: {}]\n",
+            item.id, item.description, item.basis, item.verification
+        ));
+    }
+    let superseded = bundle.work.superseded_map();
+    if !superseded.is_empty() {
+        let list: Vec<String> = superseded
+            .iter()
+            .map(|(eid, amd)| format!("{eid} ({amd})"))
+            .collect();
+        out.push_str(&format!("superseded: {}\n", list.join(", ")));
+    }
+
+    if let Some(snap) = &bundle.snapshot {
+        out.push_str(&format!("\n## Diffs ({})\n", snap.diffs.len()));
+        let use_delta = since_last && !bundle.previous_snapshot_hashes.is_empty();
+        let current_paths: BTreeSet<&str> = snap.diffs.iter().map(|d| d.path.as_str()).collect();
+        for d in &snap.diffs {
+            if !filter_diffs.is_empty() && !filter_diffs.contains(&d.id) {
+                continue;
+            }
+            if use_delta
+                && bundle
+                    .previous_snapshot_hashes
+                    .get(&d.path)
+                    .is_some_and(|prev_hash| prev_hash == &d.content_sha256)
+            {
+                out.push_str(&format!("- {} [unchanged] {}\n", d.id, d.path));
+                continue;
+            }
+            let tag = if use_delta {
+                if bundle.previous_snapshot_hashes.contains_key(&d.path) {
+                    "changed"
+                } else {
+                    "new"
+                }
+            } else {
+                d.status.as_str()
+            };
+            out.push_str(&format!("### {} [{}] {}\n", d.id, tag, d.path));
+            out.push_str(d.diff.trim_end());
+            out.push('\n');
+        }
+        if use_delta {
+            let removed: Vec<&String> = bundle
+                .previous_snapshot_hashes
+                .keys()
+                .filter(|path| !current_paths.contains(path.as_str()))
+                .collect();
+            if !removed.is_empty() {
+                out.push_str("removed_since_last:\n");
+                for path in removed {
+                    out.push_str(&format!("- {path}\n"));
+                }
+            }
+        }
+        if !snap.artifacts.is_empty() {
+            out.push_str("\n## Artifacts\n");
+            for art in &snap.artifacts {
+                out.push_str(&format!("### {} {}\n{}\n", art.diff_id, art.path, art.content.trim_end()));
+            }
+        }
+        if !snap.unverified.is_empty() {
+            out.push_str("\n## Unverified\n");
+            for u in &snap.unverified {
+                out.push_str(&format!("- {} ({}): {}\n", u.path, u.source, u.reason));
+            }
+        }
+    }
+
+    print!("{out}");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -603,6 +795,7 @@ fn run() -> Result<ExitCode, CliError> {
         "begin" => cmd_begin(&args[1..]),
         "amend" => cmd_amend(&args[1..]),
         "collect" => cmd_collect(&args[1..]),
+        "show" => cmd_show(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "path" => cmd_path(&args[1..]),
         "-h" | "--help" => {

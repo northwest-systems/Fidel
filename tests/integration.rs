@@ -1652,3 +1652,58 @@ fn test_loop_guard_superseded_strictness_and_structural_error_delta() {
         "{delta_bad}"
     );
 }
+
+#[test]
+fn test_show_compact_since_last_diff_filter_and_test_notes() {
+    let env = TestEnv::new("show_compact", true);
+    let work_id = env.begin_default("2ファイルを更新する", default_expected(), Some("session-a"));
+
+    fs::write(env.repo.join("app.txt"), "line1\nupdated-a\n").unwrap();
+    fs::write(env.repo.join("extra.txt"), "initial-extra\n").unwrap();
+
+    // First collect with --test-note
+    let c1 = env.fidel(&[
+        "collect",
+        "--work",
+        &work_id,
+        "--test-note",
+        "cargo test: 26 passed, 0 failed",
+    ]);
+    assert!(c1.status.success(), "{}", String::from_utf8_lossy(&c1.stderr));
+
+    // fidel show --compact renders unescaped diffs + test_notes and is smaller than raw JSON bundle
+    let show1 = env.fidel(&["show", "--work", &work_id, "--compact"]);
+    assert!(show1.status.success(), "{}", String::from_utf8_lossy(&show1.stderr));
+    let out1 = String::from_utf8_lossy(&show1.stdout);
+    assert!(out1.contains("test_notes:\n- cargo test: 26 passed, 0 failed"), "{out1}");
+    assert!(out1.contains("## Instruction"), "{out1}");
+    assert!(out1.contains("## Expected"), "{out1}");
+    assert!(out1.contains("updated-a"), "{out1}");
+    assert!(out1.contains("initial-extra"), "{out1}");
+    let path_out = env.fidel(&["path", "--work", &work_id]);
+    assert!(path_out.status.success());
+    let bundle_path = String::from_utf8_lossy(&path_out.stdout).trim().to_string();
+    let bundle_bytes = fs::read(&bundle_path).unwrap().len();
+    assert!(show1.stdout.len() < bundle_bytes, "compact={} bundle={}", show1.stdout.len(), bundle_bytes);
+
+    // --diff D-001 limits output to D-001 only
+    let show_one = env.fidel(&["show", "--work", &work_id, "--diff", "D-001"]);
+    assert!(show_one.status.success());
+    let out_one = String::from_utf8_lossy(&show_one.stdout);
+    assert!(out_one.contains("### D-001"), "{out_one}");
+    assert!(!out_one.contains("### D-002"), "{out_one}");
+
+    // Modify only extra.txt and re-collect -> --since-last shows unchanged 1-liner for app.txt and full diff only for extra.txt
+    fs::write(env.repo.join("extra.txt"), "updated-extra\n").unwrap();
+    let c2 = env.fidel(&["collect", "--work", &work_id]);
+    assert!(c2.status.success());
+
+    let show_delta = env.fidel(&["show", "--work", &work_id, "--since-last"]);
+    assert!(show_delta.status.success());
+    let out_delta = String::from_utf8_lossy(&show_delta.stdout);
+    assert!(out_delta.contains("[unchanged] app.txt"), "{out_delta}");
+    assert!(!out_delta.contains("+updated-a"), "{out_delta}");
+    assert!(out_delta.contains("[changed] extra.txt"), "{out_delta}");
+    assert!(out_delta.contains("+updated-extra"), "{out_delta}");
+    assert!(show_delta.stdout.len() < show1.stdout.len());
+}
