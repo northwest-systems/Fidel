@@ -379,6 +379,10 @@ pub struct WorkBundle {
     pub work: WorkRecord,
     #[serde(default)]
     pub snapshot: Option<SnapshotRecord>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub previous_snapshot_hashes: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_notes: Vec<String>,
     #[serde(default)]
     pub review: Option<ReviewFile>,
     #[serde(default)]
